@@ -515,6 +515,12 @@ func (m *Model) Telemetry() protocol.TelemetryPayload {
 func (m *Model) Command(c protocol.CommandPayload) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// после любой команды — даже отклонённой — теплица сообщает своё состояние:
+	// так сервер узнаёт настоящие requested/confirmed
+	defer func() {
+		m.lastState = ""
+		m.emitStateIfChanged()
+	}()
 	reject := func(reason string) {
 		m.emit(protocol.TypeCommandResult, protocol.CommandResultPayload{
 			CommandID: c.CommandID, Status: protocol.ResultRejected, Reason: reason,
@@ -537,7 +543,6 @@ func (m *Model) Command(c protocol.CommandPayload) {
 		default:
 			applied(0)
 			m.setMode(c.Mode)
-			m.emitStateIfChanged()
 		}
 		return
 	}
@@ -570,7 +575,6 @@ func (m *Model) Command(c protocol.CommandPayload) {
 		applied(c.Value)
 		m.req[c.Channel] = c.Value
 	}
-	m.emitStateIfChanged()
 }
 
 func clamp(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }

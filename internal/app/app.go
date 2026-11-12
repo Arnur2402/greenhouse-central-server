@@ -15,6 +15,7 @@ import (
 	"central-server/internal/alarms"
 	"central-server/internal/api"
 	"central-server/internal/auth"
+	"central-server/internal/commands"
 	"central-server/internal/config"
 	"central-server/internal/devicehub"
 	"central-server/internal/livehub"
@@ -33,6 +34,7 @@ type App struct {
 	Live      *livehub.Hub
 	Telemetry *telemetry.Service
 	Alarms    *alarms.Service
+	Commands  *commands.Service
 	api       *api.API
 	bg        sync.WaitGroup
 }
@@ -58,12 +60,15 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	a.Telemetry = telemetry.New(store, log, a.Live)
 	a.Alarms = alarms.New(store, log, a.Live)
 	a.Devices = devicehub.New(store, log, a.Live, cfg.OfflineTimeout, devicehub.Hooks{
-		Message: a.handleDeviceMessage,
-		Online:  a.Alarms.DeviceOnline,
-		Offline: a.Alarms.DeviceOffline,
+		Message:   a.handleDeviceMessage,
+		Connected: func(ctx context.Context, uid string) { a.Commands.ExpirePending(ctx, uid) },
+		Online:    a.Alarms.DeviceOnline,
+		Offline:   a.Alarms.DeviceOffline,
 	})
+	a.Commands = commands.New(store, log, a.Devices, a.Live, cfg.CommandTimeout)
 	a.api = api.New(api.Deps{
 		Cfg: cfg, Log: log, Store: store, Auth: a.Auth, Devices: a.Devices, Live: a.Live,
+		Commands: a.Commands,
 	})
 	a.api.Mux().Handle("GET /ws/device", a.Devices)
 	a.api.Mux().Handle("GET /ws/live", a.Live)
@@ -81,6 +86,8 @@ func (a *App) handleDeviceMessage(ctx context.Context, uid string, env protocol.
 		return a.Telemetry.HandleEvent(ctx, uid, env)
 	case protocol.TypeAlarm:
 		return a.Alarms.HandleDevice(ctx, uid, env)
+	case protocol.TypeCommandResult:
+		return a.Commands.HandleResult(ctx, uid, env)
 	}
 	return fmt.Errorf("%w: тип %q не обрабатывается", protocol.ErrInvalid, env.Type)
 }
@@ -119,6 +126,7 @@ func (a *App) Handler() http.Handler { return a.api.Handler() }
 // Start запускает фоновые задачи. Они останавливаются при отмене ctx.
 func (a *App) Start(ctx context.Context) {
 	a.goBG(func() { a.Devices.Run(ctx) })
+	a.goBG(func() { a.Commands.Run(ctx) })
 	a.goBG(func() { a.Telemetry.RunRetention(ctx, a.cfg.RetentionDays) })
 }
 

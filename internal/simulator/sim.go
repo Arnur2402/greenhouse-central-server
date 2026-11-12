@@ -116,6 +116,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*Sim, error) {
 		h := &House{UID: uid, Name: fmt.Sprintf("Теплица %d", i+1)}
 		h.Link = NewLink(uid, endpoint, token, log, func(c protocol.CommandPayload) { h.Model.Command(c) })
 		h.Model = NewModel(i, cfg.Seed, cfg.TimeScale, cfg.FaultRate, h.Link.Enqueue)
+		h.Link.OnConnect = h.Model.EmitState
 		s.Houses = append(s.Houses, h)
 	}
 	return s, nil
@@ -135,7 +136,6 @@ func (s *Sim) House(uid string) *House {
 func (s *Sim) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, h := range s.Houses {
-		h.Model.EmitState()
 		wg.Add(2)
 		go func() { defer wg.Done(); h.Link.Run(ctx) }()
 		go func() { defer wg.Done(); s.loop(ctx, h, int64(i)) }()

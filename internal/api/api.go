@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"central-server/internal/auth"
+	"central-server/internal/commands"
 	"central-server/internal/config"
 	"central-server/internal/storage"
 )
@@ -27,7 +28,8 @@ type Deps struct {
 	Auth  *auth.Service
 	Live  LiveHub
 	// Devices — хаб подключений теплиц.
-	Devices DeviceHub
+	Devices  DeviceHub
+	Commands *commands.Service
 }
 
 // DeviceHub — то, что REST нужно от хаба теплиц.
@@ -53,6 +55,7 @@ func New(d Deps) *API {
 	a.registerAuthRoutes()
 	a.registerDeviceRoutes()
 	a.registerGreenhouseRoutes()
+	a.registerCommandRoutes()
 	return a
 }
 

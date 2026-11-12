@@ -27,6 +27,7 @@ type Link struct {
 	token     string
 	log       *slog.Logger
 	onCommand func(protocol.CommandPayload)
+	OnConnect func() // вызывается после каждого успешного подключения
 	maxBuffer int
 
 	mu           sync.Mutex
@@ -222,6 +223,9 @@ func (l *Link) session(ctx context.Context) (wasConnected bool, err error) {
 	buffered := len(l.outbox)
 	l.mu.Unlock()
 	l.log.Info("теплица подключена к серверу", "uid", l.uid, "to_resend", buffered)
+	if l.OnConnect != nil {
+		l.OnConnect() // после hello теплица сообщает текущее состояние
+	}
 
 	ping := time.NewTicker(10 * time.Second)
 	defer ping.Stop()
