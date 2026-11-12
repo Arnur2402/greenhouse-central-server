@@ -22,6 +22,7 @@ import (
 	"central-server/internal/storage"
 	"central-server/internal/telemetry"
 	"central-server/pkg/protocol"
+	"central-server/web"
 )
 
 type App struct {
@@ -72,6 +73,16 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	})
 	a.api.Mux().Handle("GET /ws/device", a.Devices)
 	a.api.Mux().Handle("GET /ws/live", a.Live)
+
+	// временная демо-страница
+	demo := http.StripPrefix("/demo/", http.FileServerFS(web.Demo()))
+	a.api.Mux().HandleFunc("GET /demo/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		demo.ServeHTTP(w, r)
+	})
+	a.api.Mux().HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/demo/", http.StatusFound)
+	})
 	return a, nil
 }
 

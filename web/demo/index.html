@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мини-теплицы — демо</title>
+<style>
+:root {
+  --bg: #f3f5f2; --panel: #ffffff; --text: #1c2420; --muted: #6b766f; --line: #dfe5df;
+  --accent: #1f7a4d; --accent-soft: #e3f3ea; --ok: #1f7a4d; --warn: #b7791f; --warn-soft: #fdf3dc;
+  --crit: #c0392b; --crit-soft: #fdeceA; --off: #8a938d; --bad: #9aa39d; --shadow: 0 1px 3px rgba(20,40,30,.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121714; --panel: #1b221e; --text: #e6ece8; --muted: #93a099; --line: #2b352f;
+    --accent: #4cc38a; --accent-soft: #1d3329; --ok: #4cc38a; --warn: #e0b04f; --warn-soft: #3a3019;
+    --crit: #ff7b6b; --crit-soft: #3d1f1b; --off: #6f7a74; --bad: #6f7a74; --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 6px 12px; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.active { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.bad { color: var(--bad); font-style: italic; }
+
+/* вход */
+#login { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+#login form { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px;
+  width: 100%; max-width: 360px; box-shadow: var(--shadow); display: grid; gap: 14px; }
+#login h1 { margin: 0; font-size: 20px; }
+#login label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+#login input { padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+#login .error { color: var(--crit); min-height: 1.4em; font-size: 13px; }
+.note { font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 10px; }
+
+/* шапка */
+header.top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+header.top h1 { font-size: 17px; margin: 0; flex: 1 1 auto; }
+.live { font-size: 13px; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--off); display: inline-block; }
+.dot.on { background: var(--ok); }
+.summary { padding: 10px 16px 0; font-size: 13px; color: var(--muted); }
+
+/* сетка карточек */
+#grid { display: grid; gap: 14px; padding: 14px 16px 32px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px;
+  box-shadow: var(--shadow); cursor: pointer; display: grid; gap: 10px; align-content: start; }
+.card:hover, .card:focus-visible { border-color: var(--accent); outline: none; }
+.card.offline { opacity: .72; }
+.card.alarm { border-color: var(--crit); }
+.card h3 { margin: 0; font-size: 16px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sub { font-size: 12px; color: var(--muted); }
+.badge { font-size: 11px; font-weight: 700; letter-spacing: .03em; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--line); white-space: nowrap; }
+.badge.online { color: var(--ok); border-color: var(--ok); background: var(--accent-soft); }
+.badge.offline { color: var(--off); }
+.badge.mode-ALARM { color: var(--crit); border-color: var(--crit); background: var(--crit-soft); }
+.metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 0; }
+.metrics div { min-width: 0; }
+.metrics dt { font-size: 11px; color: var(--muted); }
+.metrics dd { margin: 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.metrics dd .bad { font-size: 13px; font-weight: 400; }
+.metrics dd small { font-size: 11px; font-weight: 400; color: var(--muted); }
+ul.alarms { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+ul.alarms li { font-size: 13px; padding: 5px 8px; border-radius: 8px; color: var(--crit); background: var(--crit-soft);
+  display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+ul.alarms li.WARNING { color: var(--warn); background: var(--warn-soft); }
+ul.alarms li button { padding: 2px 8px; font-size: 12px; }
+
+/* панель теплицы */
+#overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 10; }
+#detail { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100%); background: var(--bg);
+  border-left: 1px solid var(--line); z-index: 11; overflow-y: auto; padding: 16px; display: grid; gap: 14px; align-content: start; }
+#detail h2 { margin: 0; font-size: 19px; }
+#detail section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+#detail h4 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.modes { display: flex; gap: 6px; flex-wrap: wrap; }
+.channel { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.channel:first-of-type { border-top: 0; padding-top: 0; }
+.channel .name { font-weight: 600; font-size: 14px; }
+.channel .vals { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.channel .vals b { color: var(--text); }
+.channel .vals .diff { color: var(--warn); }
+.channel input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+.bar { grid-column: 1 / -1; height: 5px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s linear; }
+.readings { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 14px; margin: 0; }
+.readings dt { font-size: 11px; color: var(--muted); }
+.readings dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.readings dd .bad { font-weight: 400; font-size: 13px; }
+ul.log { list-style: none; margin: 0; padding: 0; font-size: 13px; display: grid; gap: 4px; }
+ul.log li { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+ul.log time { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+ul.log .grow { flex: 1; min-width: 0; }
+.st { font-size: 11px; font-weight: 700; }
+.st.APPLIED { color: var(--ok); } .st.REJECTED, .st.TIMEOUT { color: var(--crit); }
+.st.SENT { color: var(--warn); } .st.PENDING_OFFLINE, .st.EXPIRED { color: var(--off); }
+#toasts { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 20; display: grid; gap: 8px; width: min(440px, 92%); }
+.toast { background: var(--text); color: var(--bg); padding: 10px 14px; border-radius: 10px; font-size: 14px; box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+.toast.err { background: var(--crit); color: #fff; }
+</style>
+</head>
+<body>
+
+<div id="login">
+  <form id="login-form" autocomplete="on">
+    <h1>Умные мини-теплицы</h1>
+    <label>Логин <input id="login-name" name="username" autocomplete="username" required autofocus></label>
+    <label>Пароль <input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
+    <div class="error" id="login-error"></div>
+    <button class="primary" type="submit">Войти</button>
+    <div class="note">Временная демо-страница центрального сервера. Основной интерфейс будет отдельным приложением.</div>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="top">
+    <h1>Умные мини-теплицы</h1>
+    <span class="live"><span class="dot" id="live-dot"></span><span id="live-text">нет связи</span></span>
+    <span class="sub" id="who"></span>
+    <button id="logout" type="button">Выйти</button>
+  </header>
+  <div class="summary" id="summary"></div>
+  <main id="grid"></main>
+</div>
+
+<div id="overlay" class="hidden"></div>
+<aside id="detail" class="hidden" aria-label="Теплица"></aside>
+<div id="toasts"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
