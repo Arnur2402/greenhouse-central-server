@@ -69,7 +69,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	a.Commands = commands.New(store, log, a.Devices, a.Live, cfg.CommandTimeout)
 	a.api = api.New(api.Deps{
 		Cfg: cfg, Log: log, Store: store, Auth: a.Auth, Devices: a.Devices, Live: a.Live,
-		Commands: a.Commands,
+		Commands: a.Commands, Alarms: a.Alarms,
 	})
 	a.api.Mux().Handle("GET /ws/device", a.Devices)
 	a.api.Mux().Handle("GET /ws/live", a.Live)

@@ -139,6 +139,28 @@ func (s *Store) QueryTelemetry(ctx context.Context, uid string, from, to, stepMS
 	return collect(rows, err, scanTelemetry)
 }
 
+// StreamTelemetry передаёт кадры за период в fn по одному, по возрастанию времени.
+// Нужен для экспорта: период может быть большим, в память он не загружается.
+func (s *Store) StreamTelemetry(ctx context.Context, uid string, from, to int64, fn func(TelemetryRow) error) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT ts, seq, `+telemetryFieldCols+`, quality_json FROM telemetry
+		 WHERE device_uid = ? AND ts >= ? AND ts <= ? ORDER BY ts`, uid, from, to)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		row, err := scanTelemetry(rows)
+		if err != nil {
+			return err
+		}
+		if err := fn(row); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // DeleteTelemetryBefore удаляет телеметрию старше beforeMS и возвращает число удалённых строк.
 func (s *Store) DeleteTelemetryBefore(ctx context.Context, beforeMS int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM telemetry WHERE ts < ?`, beforeMS)

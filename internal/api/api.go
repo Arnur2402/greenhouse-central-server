@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	"central-server/internal/alarms"
 	"central-server/internal/auth"
 	"central-server/internal/commands"
 	"central-server/internal/config"
@@ -30,6 +31,7 @@ type Deps struct {
 	// Devices — хаб подключений теплиц.
 	Devices  DeviceHub
 	Commands *commands.Service
+	Alarms   *alarms.Service
 }
 
 // DeviceHub — то, что REST нужно от хаба теплиц.
@@ -56,6 +58,7 @@ func New(d Deps) *API {
 	a.registerDeviceRoutes()
 	a.registerGreenhouseRoutes()
 	a.registerCommandRoutes()
+	a.registerAdminRoutes()
 	return a
 }
 
