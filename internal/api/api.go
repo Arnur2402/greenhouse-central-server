@@ -52,6 +52,7 @@ func New(d Deps) *API {
 	a.mux.HandleFunc("GET /api/health", a.health)
 	a.registerAuthRoutes()
 	a.registerDeviceRoutes()
+	a.registerGreenhouseRoutes()
 	return a
 }
 

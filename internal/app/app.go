@@ -17,6 +17,7 @@ import (
 	"central-server/internal/auth"
 	"central-server/internal/config"
 	"central-server/internal/devicehub"
+	"central-server/internal/livehub"
 	"central-server/internal/storage"
 	"central-server/internal/telemetry"
 	"central-server/pkg/protocol"
@@ -27,8 +28,9 @@ type App struct {
 	log   *slog.Logger
 	Store *storage.Store
 	Auth  *auth.Service
-	// Devices — подключения теплиц.
+	// Devices — подключения теплиц, Live — подключения браузеров.
 	Devices   *devicehub.Hub
+	Live      *livehub.Hub
 	Telemetry *telemetry.Service
 	Alarms    *alarms.Service
 	api       *api.API
@@ -52,15 +54,19 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 		store.Close()
 		return nil, err
 	}
-	a.Telemetry = telemetry.New(store, log, nil)
-	a.Alarms = alarms.New(store, log, nil)
-	a.Devices = devicehub.New(store, log, nil, cfg.OfflineTimeout, devicehub.Hooks{
+	a.Live = livehub.New(a.Auth, store, log, cfg.CORSOrigins)
+	a.Telemetry = telemetry.New(store, log, a.Live)
+	a.Alarms = alarms.New(store, log, a.Live)
+	a.Devices = devicehub.New(store, log, a.Live, cfg.OfflineTimeout, devicehub.Hooks{
 		Message: a.handleDeviceMessage,
 		Online:  a.Alarms.DeviceOnline,
 		Offline: a.Alarms.DeviceOffline,
 	})
-	a.api = api.New(api.Deps{Cfg: cfg, Log: log, Store: store, Auth: a.Auth, Devices: a.Devices})
+	a.api = api.New(api.Deps{
+		Cfg: cfg, Log: log, Store: store, Auth: a.Auth, Devices: a.Devices, Live: a.Live,
+	})
 	a.api.Mux().Handle("GET /ws/device", a.Devices)
+	a.api.Mux().Handle("GET /ws/live", a.Live)
 	return a, nil
 }
 
@@ -127,6 +133,7 @@ func (a *App) goBG(fn func()) {
 // Close освобождает ресурсы: соединения и БД. Вызывается после отмены ctx, переданного в Start.
 func (a *App) Close() {
 	a.Devices.Close()
+	a.Live.Close()
 	a.bg.Wait()
 	if err := a.Store.Close(); err != nil {
 		a.log.Warn("закрытие БД", "err", err)
