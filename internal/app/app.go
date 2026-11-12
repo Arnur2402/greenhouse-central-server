@@ -5,25 +5,74 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"time"
 
 	"central-server/internal/api"
+	"central-server/internal/auth"
 	"central-server/internal/config"
+	"central-server/internal/storage"
 )
 
 type App struct {
-	cfg config.Config
-	log *slog.Logger
-	api *api.API
+	cfg   config.Config
+	log   *slog.Logger
+	Store *storage.Store
+	Auth  *auth.Service
+	api   *api.API
 }
 
 func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error) {
-	a := &App{cfg: cfg, log: log}
-	a.api = api.New(api.Deps{Cfg: cfg, Log: log})
+	store, err := storage.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("БД: %w", err)
+	}
+	a := &App{cfg: cfg, log: log, Store: store}
+	if a.Auth, err = auth.New(cfg.JWTSecret, cfg.JWTTTL, store); err != nil {
+		store.Close()
+		return nil, err
+	}
+	if cfg.JWTSecret == "" {
+		log.Warn("JWT_SECRET не задан: после перезапуска сервера пользователям придётся войти заново")
+	}
+	if err := a.bootstrapAdmin(ctx); err != nil {
+		store.Close()
+		return nil, err
+	}
+	a.api = api.New(api.Deps{Cfg: cfg, Log: log, Store: store, Auth: a.Auth})
 	return a, nil
+}
+
+// bootstrapAdmin создаёт первого ENGINEER, если пользователей ещё нет.
+func (a *App) bootstrapAdmin(ctx context.Context) error {
+	n, err := a.Store.CountUsers(ctx)
+	if err != nil || n > 0 {
+		return err
+	}
+	password := a.cfg.AdminPassword
+	generated := password == ""
+	if generated {
+		if password, err = auth.RandomSecret(9); err != nil {
+			return err
+		}
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return fmt.Errorf("ADMIN_PASSWORD: %w", err)
+	}
+	if _, err := a.Store.CreateUser(ctx, a.cfg.AdminLogin, hash, auth.RoleEngineer, "Администратор"); err != nil {
+		return err
+	}
+	if generated {
+		a.log.Warn("создан первый ENGINEER со случайным паролем — сохраните его, он больше не будет показан",
+			"login", a.cfg.AdminLogin, "password", password)
+	} else {
+		a.log.Info("создан первый ENGINEER", "login", a.cfg.AdminLogin)
+	}
+	return nil
 }
 
 func (a *App) Handler() http.Handler { return a.api.Handler() }
@@ -32,7 +81,11 @@ func (a *App) Handler() http.Handler { return a.api.Handler() }
 func (a *App) Start(ctx context.Context) {}
 
 // Close освобождает ресурсы: соединения и БД.
-func (a *App) Close() {}
+func (a *App) Close() {
+	if err := a.Store.Close(); err != nil {
+		a.log.Warn("закрытие БД", "err", err)
+	}
+}
 
 // Run слушает HTTP до отмены ctx, затем корректно останавливается.
 func (a *App) Run(ctx context.Context) error {

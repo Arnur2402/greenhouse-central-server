@@ -14,13 +14,24 @@ import (
 	"strconv"
 	"time"
 
+	"central-server/internal/auth"
 	"central-server/internal/config"
+	"central-server/internal/storage"
 )
 
 // Deps — зависимости API. Заполняются в internal/app.
 type Deps struct {
-	Cfg config.Config
-	Log *slog.Logger
+	Cfg   config.Config
+	Log   *slog.Logger
+	Store *storage.Store
+	Auth  *auth.Service
+	Live  LiveHub
+}
+
+// LiveHub — то, что REST нужно от хаба браузерных соединений.
+type LiveHub interface {
+	// RefreshAccess пересчитывает, какие теплицы видит каждое открытое соединение.
+	RefreshAccess()
 }
 
 type API struct {
@@ -32,6 +43,7 @@ type API struct {
 func New(d Deps) *API {
 	a := &API{Deps: d, mux: http.NewServeMux(), started: time.Now()}
 	a.mux.HandleFunc("GET /api/health", a.health)
+	a.registerAuthRoutes()
 	return a
 }
 
