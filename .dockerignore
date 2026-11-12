@@ -1,0 +1,9 @@
+.git
+.github
+.claude
+bin
+data
+*.db
+*.db-wal
+*.db-shm
+sim-tokens.json

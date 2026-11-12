@@ -1,0 +1,40 @@
+# Демо одной командой: docker compose up --build
+# Демо-страница: http://localhost:8080/demo/  (admin / значение ADMIN_PASSWORD)
+#
+# Для настоящей установки задайте свои ADMIN_PASSWORD и JWT_SECRET (файл .env или окружение)
+# и уберите сервис simulator.
+
+services:
+  server:
+    build: .
+    image: greenhouse-central:local
+    environment:
+      ADMIN_LOGIN: admin
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin12345}
+      JWT_SECRET: ${JWT_SECRET:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+    ports:
+      - "8080:8080"
+    volumes:
+      - central-data:/data
+    restart: unless-stopped
+
+  simulator:
+    build: .
+    image: greenhouse-central:local
+    entrypoint: ["/usr/local/bin/simulator"]
+    command: ["-provision"]
+    environment:
+      SIM_SERVER_URL: http://server:8080
+      SIM_ADMIN_LOGIN: admin
+      SIM_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin12345}
+      SIM_COUNT: ${SIM_COUNT:-8}
+      SIM_CONTROL_ADDR: 0.0.0.0:8090
+    ports:
+      - "127.0.0.1:8090:8090" # управление отказами симулятора, только с этой машины
+    depends_on:
+      - server
+    restart: unless-stopped
+
+volumes:
+  central-data:

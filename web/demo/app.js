@@ -182,7 +182,9 @@ function onLive(m) {
 
 function upsert(list, item) {
   const i = list.findIndex((x) => x.id === item.id);
-  if (i >= 0) list[i] = item; else list.unshift(item);
+  if (i < 0) list.unshift(item);
+  // ответ на POST (SENT) может прийти позже live-обновления с итоговым статусом — итог не затираем
+  else if (!(item.status === 'SENT' && list[i].status !== 'SENT')) list[i] = item;
   list.length = Math.min(list.length, 15);
 }
 

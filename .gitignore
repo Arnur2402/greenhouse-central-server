@@ -1,4 +1,5 @@
 /bin/
+/.claude/
 /data/
 *.db
 *.db-wal
