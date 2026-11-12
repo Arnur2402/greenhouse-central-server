@@ -1,0 +1,10 @@
+/bin/
+/data/
+*.db
+*.db-wal
+*.db-shm
+sim-tokens.json
+.env
+*.exe
+*.test
+*.out

@@ -1,0 +1,172 @@
+// Package api — REST-обработчики центрального сервера.
+package api
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"runtime/debug"
+	"strconv"
+	"time"
+
+	"central-server/internal/config"
+)
+
+// Deps — зависимости API. Заполняются в internal/app.
+type Deps struct {
+	Cfg config.Config
+	Log *slog.Logger
+}
+
+type API struct {
+	Deps
+	mux     *http.ServeMux
+	started time.Time
+}
+
+func New(d Deps) *API {
+	a := &API{Deps: d, mux: http.NewServeMux(), started: time.Now()}
+	a.mux.HandleFunc("GET /api/health", a.health)
+	return a
+}
+
+// Mux позволяет подключить дополнительные обработчики (WebSocket, демо-страница).
+func (a *API) Mux() *http.ServeMux { return a.mux }
+
+func (a *API) Handler() http.Handler {
+	return a.recoverer(a.logging(a.cors(a.mux)))
+}
+
+func (a *API) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"version":  config.Version,
+		"time":     time.Now().UnixMilli(),
+		"uptime_s": int64(time.Since(a.started).Seconds()),
+	})
+}
+
+// ---- вспомогательные функции ----
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (a *API) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	a.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	writeError(w, http.StatusInternalServerError, "внутренняя ошибка сервера")
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "не удалось прочитать тело запроса")
+		return false
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// queryInt64 читает целочисленный параметр запроса; пустой → def.
+func queryInt64(r *http.Request, key string, def int64) (int64, error) {
+	v := r.URL.Query().Get(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("параметр %s должен быть целым числом", key)
+	}
+	return n, nil
+}
+
+// ---- middleware ----
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijack не поддерживается")
+	}
+	return h.Hijack()
+}
+
+func (a *API) logging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+		next.ServeHTTP(sw, r)
+		a.Log.Debug("http", "method", r.Method, "path", r.URL.Path, "status", sw.status, "dur", time.Since(start))
+	})
+}
+
+func (a *API) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				a.Log.Error("panic", "path", r.URL.Path, "panic", rec, "stack", string(debug.Stack()))
+				writeError(w, http.StatusInternalServerError, "внутренняя ошибка сервера")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *API) originAllowed(origin string) bool {
+	for _, o := range a.Cfg.CORSOrigins {
+		if o == "*" || o == origin {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *API) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && a.originAllowed(origin) {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Add("Vary", "Origin")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			h.Set("Access-Control-Max-Age", "600")
+			if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
