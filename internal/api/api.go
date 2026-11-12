@@ -26,6 +26,13 @@ type Deps struct {
 	Store *storage.Store
 	Auth  *auth.Service
 	Live  LiveHub
+	// Devices — хаб подключений теплиц.
+	Devices DeviceHub
+}
+
+// DeviceHub — то, что REST нужно от хаба теплиц.
+type DeviceHub interface {
+	Disconnect(uid string)
 }
 
 // LiveHub — то, что REST нужно от хаба браузерных соединений.
@@ -44,6 +51,7 @@ func New(d Deps) *API {
 	a := &API{Deps: d, mux: http.NewServeMux(), started: time.Now()}
 	a.mux.HandleFunc("GET /api/health", a.health)
 	a.registerAuthRoutes()
+	a.registerDeviceRoutes()
 	return a
 }
 
