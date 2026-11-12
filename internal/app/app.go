@@ -12,11 +12,14 @@ import (
 	"sync"
 	"time"
 
+	"central-server/internal/alarms"
 	"central-server/internal/api"
 	"central-server/internal/auth"
 	"central-server/internal/config"
 	"central-server/internal/devicehub"
 	"central-server/internal/storage"
+	"central-server/internal/telemetry"
+	"central-server/pkg/protocol"
 )
 
 type App struct {
@@ -25,9 +28,11 @@ type App struct {
 	Store *storage.Store
 	Auth  *auth.Service
 	// Devices — подключения теплиц.
-	Devices *devicehub.Hub
-	api     *api.API
-	bg      sync.WaitGroup
+	Devices   *devicehub.Hub
+	Telemetry *telemetry.Service
+	Alarms    *alarms.Service
+	api       *api.API
+	bg        sync.WaitGroup
 }
 
 func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error) {
@@ -47,10 +52,31 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 		store.Close()
 		return nil, err
 	}
-	a.Devices = devicehub.New(store, log, nil, cfg.OfflineTimeout, devicehub.Hooks{})
+	a.Telemetry = telemetry.New(store, log, nil)
+	a.Alarms = alarms.New(store, log, nil)
+	a.Devices = devicehub.New(store, log, nil, cfg.OfflineTimeout, devicehub.Hooks{
+		Message: a.handleDeviceMessage,
+		Online:  a.Alarms.DeviceOnline,
+		Offline: a.Alarms.DeviceOffline,
+	})
 	a.api = api.New(api.Deps{Cfg: cfg, Log: log, Store: store, Auth: a.Auth, Devices: a.Devices})
 	a.api.Mux().Handle("GET /ws/device", a.Devices)
 	return a, nil
+}
+
+// handleDeviceMessage раздаёт сообщения теплицы по сервисам.
+func (a *App) handleDeviceMessage(ctx context.Context, uid string, env protocol.Envelope) error {
+	switch env.Type {
+	case protocol.TypeTelemetry:
+		return a.Telemetry.HandleTelemetry(ctx, uid, env)
+	case protocol.TypeState:
+		return a.Telemetry.HandleState(ctx, uid, env)
+	case protocol.TypeEvent:
+		return a.Telemetry.HandleEvent(ctx, uid, env)
+	case protocol.TypeAlarm:
+		return a.Alarms.HandleDevice(ctx, uid, env)
+	}
+	return fmt.Errorf("%w: тип %q не обрабатывается", protocol.ErrInvalid, env.Type)
 }
 
 // bootstrapAdmin создаёт первого ENGINEER, если пользователей ещё нет.
@@ -87,6 +113,7 @@ func (a *App) Handler() http.Handler { return a.api.Handler() }
 // Start запускает фоновые задачи. Они останавливаются при отмене ctx.
 func (a *App) Start(ctx context.Context) {
 	a.goBG(func() { a.Devices.Run(ctx) })
+	a.goBG(func() { a.Telemetry.RunRetention(ctx, a.cfg.RetentionDays) })
 }
 
 func (a *App) goBG(fn func()) {
