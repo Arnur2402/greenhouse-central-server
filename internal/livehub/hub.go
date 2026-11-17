@@ -37,9 +37,10 @@ type Hub struct {
 }
 
 type client struct {
-	userID int64
-	conn   *websocket.Conn
-	send   chan []byte
+	userID       int64
+	tokenVersion int64
+	conn         *websocket.Conn
+	send         chan []byte
 
 	// доступ; меняется под Hub.mu
 	all  bool
@@ -101,8 +102,8 @@ func (h *Hub) RefreshAccess() {
 	h.mu.Unlock()
 	for _, c := range clients {
 		u, err := h.store.GetUser(ctx, c.userID)
-		if errors.Is(err, storage.ErrNotFound) {
-			c.conn.CloseNow()
+		if errors.Is(err, storage.ErrNotFound) || (err == nil && u.TokenVersion != c.tokenVersion) {
+			c.conn.CloseNow() // пользователь удалён или его токены отозваны
 			continue
 		}
 		if err != nil {
@@ -136,7 +137,7 @@ func (h *Hub) acceptOptions() *websocket.AcceptOptions {
 
 // ServeHTTP — endpoint GET /ws/live?token=<jwt>.
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	u, err := h.auth.Authenticate(r, true)
+	u, sess, err := h.auth.Authenticate(r, true)
 	if errors.Is(err, auth.ErrUnauthorized) {
 		http.Error(w, `{"error":"требуется авторизация"}`, http.StatusUnauthorized)
 		return
@@ -157,7 +158,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
-	c := &client{userID: u.ID, conn: conn, send: make(chan []byte, 256), all: all, uids: uids}
+	c := &client{userID: u.ID, tokenVersion: u.TokenVersion, conn: conn, send: make(chan []byte, 256), all: all, uids: uids}
+	// токен истёк — соединение закрывается, браузер должен войти заново
+	expiry := time.AfterFunc(time.Until(sess.ExpiresAt), func() {
+		conn.Close(websocket.StatusPolicyViolation, "token expired")
+	})
+	defer expiry.Stop()
 
 	h.wg.Add(1)
 	defer h.wg.Done()

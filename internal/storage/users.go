@@ -12,13 +12,15 @@ type User struct {
 	Role         string `json:"role"`
 	FullName     string `json:"full_name"`
 	CreatedAt    int64  `json:"created_at"`
+	// TokenVersion растёт при смене пароля или роли: выданные раньше JWT перестают действовать.
+	TokenVersion int64 `json:"-"`
 }
 
-const userCols = `id, login, password_hash, role, full_name, created_at`
+const userCols = `id, login, password_hash, role, full_name, created_at, token_version`
 
 func scanUser(sc scanner) (User, error) {
 	var u User
-	err := sc.Scan(&u.ID, &u.Login, &u.PasswordHash, &u.Role, &u.FullName, &u.CreatedAt)
+	err := sc.Scan(&u.ID, &u.Login, &u.PasswordHash, &u.Role, &u.FullName, &u.CreatedAt, &u.TokenVersion)
 	return u, err
 }
 
@@ -79,14 +81,20 @@ type UserPatch struct {
 	FullName     *string
 }
 
+// UpdateUser меняет пользователя. Смена пароля или роли отзывает все его токены.
 func (s *Store) UpdateUser(ctx context.Context, id int64, p UserPatch) (*User, error) {
+	revoke := 0
+	if p.PasswordHash != nil || p.Role != nil {
+		revoke = 1
+	}
 	err := affected(s.db.ExecContext(ctx,
 		`UPDATE users SET
 		   password_hash = COALESCE(?, password_hash),
 		   role          = COALESCE(?, role),
-		   full_name     = COALESCE(?, full_name)
+		   full_name     = COALESCE(?, full_name),
+		   token_version = token_version + ?
 		 WHERE id = ?`,
-		p.PasswordHash, p.Role, p.FullName, id))
+		p.PasswordHash, p.Role, p.FullName, revoke, id))
 	if err != nil {
 		return nil, err
 	}
@@ -114,10 +122,31 @@ func (s *Store) SetAssignment(ctx context.Context, uid string, userID *int64) er
 	return err
 }
 
+// Assignments возвращает студентов всех теплиц: uid → пользователь.
+func (s *Store) Assignments(ctx context.Context) (map[string]User, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT a.device_uid, u.id, u.login, u.password_hash, u.role, u.full_name, u.created_at, u.token_version
+		 FROM assignments a JOIN users u ON u.id = a.user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]User{}
+	for rows.Next() {
+		var uid string
+		var u User
+		if err := rows.Scan(&uid, &u.ID, &u.Login, &u.PasswordHash, &u.Role, &u.FullName, &u.CreatedAt, &u.TokenVersion); err != nil {
+			return nil, err
+		}
+		out[uid] = u
+	}
+	return out, rows.Err()
+}
+
 // AssignedUser возвращает студента теплицы или nil.
 func (s *Store) AssignedUser(ctx context.Context, uid string) (*User, error) {
 	u, err := scanUser(s.db.QueryRowContext(ctx,
-		`SELECT u.id, u.login, u.password_hash, u.role, u.full_name, u.created_at
+		`SELECT u.id, u.login, u.password_hash, u.role, u.full_name, u.created_at, u.token_version
 		 FROM assignments a JOIN users u ON u.id = a.user_id WHERE a.device_uid = ?`, uid))
 	if err == sql.ErrNoRows {
 		return nil, nil

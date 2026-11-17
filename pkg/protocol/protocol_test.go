@@ -93,9 +93,22 @@ func TestReadingJSON(t *testing.T) {
 		t.Error("неизвестное поле должно пропускаться")
 	}
 
-	// VALID без значения — ошибка
-	if err := json.Unmarshal([]byte(`{"temp_in":{"q":"VALID"}}`), &p); err == nil {
-		t.Error("ожидалась ошибка: VALID без значения")
+	// испорченные измерения не ломают кадр: каждое становится SENSOR_ERROR, остальные поля живы
+	bad := `{"temp_in":{"q":"VALID"},"rh_in":{"v":"abc","q":"VALID"},"co2":{"v":1e300,"q":"VALID"},` +
+		`"o2":7,"ppfd":{"v":-5,"q":"VALID"},"rh_out":{"v":15000,"q":"VALID"},"leak":{"v":2,"q":"VALID"},` +
+		`"water_level":{"v":5000,"q":"VALID"}}`
+	p = nil
+	if err := json.Unmarshal([]byte(bad), &p); err != nil {
+		t.Fatalf("кадр с битыми полями должен разбираться: %v", err)
+	}
+	phys = p.Physical()
+	for _, name := range []string{"temp_in", "rh_in", "co2", "o2", "ppfd", "rh_out", "leak"} {
+		if v := phys[name]; v.Value != nil || v.Quality != QualitySensorError {
+			t.Errorf("%s = %+v, ожидался SENSOR_ERROR без значения", name, v)
+		}
+	}
+	if v := phys["water_level"]; v.Value != 50.0 || v.Quality != QualityValid {
+		t.Errorf("water_level = %+v", v)
 	}
 
 	// сериализация: bool → true/false, число → целое
@@ -108,6 +121,33 @@ func TestReadingJSON(t *testing.T) {
 	}
 	if string(out) != `{"leak":{"v":true,"q":"VALID"},"temp_in":{"v":2346,"q":"VALID"}}` {
 		t.Errorf("marshal = %s", out)
+	}
+}
+
+func TestVPD(t *testing.T) {
+	// 25 °C, 60 %: давление насыщения ≈ 3.168 кПа, VPD ≈ 1.267 кПа
+	if v := VPD(25, 60); math.Abs(v-1.267) > 0.005 {
+		t.Errorf("VPD(25, 60) = %.4f", v)
+	}
+	if v := VPD(20, 100); v != 0 {
+		t.Errorf("VPD при 100 %% = %v", v)
+	}
+	d := Derive(map[string]PhysicalValue{
+		"temp_in": {Value: 25.0, Quality: QualityValid},
+		"rh_in":   {Value: 60.0, Quality: QualityValid},
+	})
+	if v := d["vpd"]; v.Quality != QualityValid || math.Abs(v.Value.(float64)-1.267) > 0.005 {
+		t.Errorf("vpd = %+v", v)
+	}
+	d = Derive(map[string]PhysicalValue{
+		"temp_in": {Value: 25.0, Quality: QualityValid},
+		"rh_in":   {Quality: QualityStale},
+	})
+	if v := d["vpd"]; v.Value != nil || v.Quality != QualityStale {
+		t.Errorf("vpd без влажности = %+v", v)
+	}
+	if Derive(map[string]PhysicalValue{"ppfd": {Value: 1.0, Quality: QualityValid}}) != nil {
+		t.Error("без температуры и влажности VPD не вычисляется")
 	}
 }
 

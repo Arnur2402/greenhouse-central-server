@@ -80,15 +80,15 @@ func TestDevices(t *testing.T) {
 		t.Fatalf("rename: %v", err)
 	}
 
-	must(t, s.SetDeviceStatus(ctx, "GH-01", StatusOnline))
-	must(t, s.TouchDevice(ctx, "GH-01", 1000))
-	stale, err := s.StaleOnlineDevices(ctx, 2000)
-	if err != nil || len(stale) != 1 {
-		t.Fatalf("stale = %v, %v", stale, err)
+	must(t, s.SetDeviceOnline(ctx, "GH-01", true, 1000))
+	must(t, s.MarkSeen(ctx, "GH-01", 7, 2000))
+	must(t, s.SetDeviceOnline(ctx, "GH-01", false, 1500)) // время активности не уменьшается
+	d, _ = s.GetDevice(ctx, "GH-01")
+	if d.Status != StatusOffline || d.LastSeq != 7 || d.LastSeenMS != 2000 {
+		t.Fatalf("device = %+v", d)
 	}
-	stale, _ = s.StaleOnlineDevices(ctx, 500)
-	if len(stale) != 0 {
-		t.Fatalf("stale = %v", stale)
+	if err := s.MarkSeen(ctx, "nope", 1, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkSeen несуществующего: %v", err)
 	}
 
 	must(t, s.SetChannelRequested(ctx, "GH-01", "LIGHT_W", 500, 1))
@@ -158,9 +158,19 @@ func TestTelemetryIdempotentAndQuality(t *testing.T) {
 		t.Fatalf("thin = %d, %v", len(thin), err)
 	}
 
+	s.CreateDevice(ctx, "GH-02", "Т2", "h2")
+	s.InsertTelemetry(ctx, "GH-02", 500, 1, frame)
+	latest, err := s.LatestTelemetryAll(ctx)
+	if err != nil || len(latest) != 2 || latest["GH-01"].TS != 21_000 || latest["GH-02"].TS != 500 {
+		t.Fatalf("latest all = %+v, %v", latest, err)
+	}
+
 	n, err := s.DeleteTelemetryBefore(ctx, 12_000)
-	if err != nil || n != 1 {
+	if err != nil || n != 2 {
 		t.Fatalf("retention: %d, %v", n, err)
+	}
+	if n, _ := s.CountTelemetry(ctx, "GH-01", 0, 1<<62); n != 10 {
+		t.Fatalf("после retention осталось %d кадров", n)
 	}
 }
 

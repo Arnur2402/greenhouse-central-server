@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"central-server/internal/alarms"
@@ -49,10 +50,19 @@ type API struct {
 	Deps
 	mux     *http.ServeMux
 	started time.Time
+
+	loginPerAccount *auth.Limiter // неудачные входы: адрес + логин
+	loginPerIP      *auth.Limiter // неудачные входы: адрес
+	commandsPerUser *auth.Limiter // команды теплицам
 }
 
 func New(d Deps) *API {
-	a := &API{Deps: d, mux: http.NewServeMux(), started: time.Now()}
+	a := &API{
+		Deps: d, mux: http.NewServeMux(), started: time.Now(),
+		loginPerAccount: auth.NewLimiter(1.0/60, 5), // 5 попыток, затем 1 в минуту
+		loginPerIP:      auth.NewLimiter(1.0/6, 30), // 30 попыток, затем 10 в минуту
+		commandsPerUser: auth.NewLimiter(5, 20),     // 5 команд в секунду, всплеск до 20
+	}
 	a.mux.HandleFunc("GET /api/health", a.health)
 	a.registerAuthRoutes()
 	a.registerDeviceRoutes()
@@ -66,7 +76,40 @@ func New(d Deps) *API {
 func (a *API) Mux() *http.ServeMux { return a.mux }
 
 func (a *API) Handler() http.Handler {
-	return a.recoverer(a.logging(a.cors(a.mux)))
+	return a.recoverer(a.logging(a.securityHeaders(a.cors(a.mux))))
+}
+
+// clientIP — адрес клиента. Заголовкам X-Forwarded-For не доверяем: их может подделать кто угодно.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func tooMany(w http.ResponseWriter, retry time.Duration, msg string) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+	writeError(w, http.StatusTooManyRequests, msg)
+}
+
+// securityHeaders добавляет защитные заголовки ко всем ответам.
+func (a *API) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "+
+			"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		if a.Cfg.TLSEnabled() {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-store") // ответы API содержат данные пользователя
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
@@ -162,6 +205,9 @@ func (a *API) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(rec) // штатный способ прервать ответ — отдаём серверу
+				}
 				a.Log.Error("panic", "path", r.URL.Path, "panic", rec, "stack", string(debug.Stack()))
 				writeError(w, http.StatusInternalServerError, "внутренняя ошибка сервера")
 			}

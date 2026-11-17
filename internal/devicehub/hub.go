@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -21,6 +22,15 @@ import (
 // ErrOffline — у теплицы нет открытого соединения.
 var ErrOffline = errors.New("теплица не подключена")
 
+const (
+	readLimit      = 256 << 10            // максимальный размер кадра от теплицы
+	persistEvery   = 5 * time.Second      // как часто сохранять last_seen, если приходят только ping
+	maxClockSkew   = 5 * time.Minute      // время устройства из будущего дальше этого — не доверяем
+	minDeviceTS    = int64(1577836800000) // 2020-01-01: более раннее время — сбитые часы устройства
+	replaceTimeout = 5 * time.Second      // ожидание завершения старого соединения той же теплицы
+	writeTimeout   = 5 * time.Second
+)
+
 // Publisher рассылает события браузерам (реализует livehub.Hub).
 type Publisher interface {
 	Publish(deviceUID, typ string, data any)
@@ -29,7 +39,7 @@ type Publisher interface {
 // Hooks — обработчики, которые подключает internal/app. Любой может быть nil.
 type Hooks struct {
 	// Message обрабатывает сообщение с seq (telemetry, state, alarm, event, command_result).
-	// Обработка должна быть идемпотентной. Ошибка protocol.ErrInvalid означает «подтвердить и отбросить»,
+	// Ошибка protocol.ErrInvalid означает «подтвердить и отбросить»,
 	// любая другая — «не подтверждать, устройство пришлёт ещё раз».
 	Message func(ctx context.Context, uid string, env protocol.Envelope) error
 	// Connected вызывается после hello.
@@ -37,6 +47,20 @@ type Hooks struct {
 	// Online / Offline вызываются при смене статуса.
 	Online  func(ctx context.Context, uid string)
 	Offline func(ctx context.Context, uid string)
+}
+
+// device — состояние теплицы в памяти. Источник правды для статуса и seq во время работы;
+// в БД сохраняется при каждом изменении.
+type device struct {
+	uid       string
+	online    atomic.Bool
+	lastSeen  atomic.Int64 // Unix мс, последнее сообщение
+	persisted atomic.Int64 // last_seen, который уже записан в БД
+
+	msgMu   sync.Mutex // сообщения одной теплицы обрабатываются строго по очереди
+	lastSeq int64      // под msgMu
+
+	statusMu sync.Mutex // переходы ONLINE ↔ OFFLINE (запись в БД + хуки) не перемешиваются
 }
 
 type Hub struct {
@@ -47,16 +71,16 @@ type Hub struct {
 	hooks   Hooks
 
 	mu       sync.Mutex
+	devices  map[string]*device
 	sessions map[string]*session
-	online   map[string]bool
 	wg       sync.WaitGroup
 }
 
 type session struct {
-	uid     string
-	conn    *websocket.Conn
-	wmu     sync.Mutex
-	lastSeq int64
+	uid  string
+	conn *websocket.Conn
+	wmu  sync.Mutex
+	done chan struct{} // закрывается, когда обработчик соединения завершился
 }
 
 func (s *session) send(ctx context.Context, typ string, payload any) error {
@@ -64,17 +88,13 @@ func (s *session) send(ctx context.Context, typ string, payload any) error {
 	if err != nil {
 		return err
 	}
-	return s.sendEnvelope(ctx, env)
-}
-
-func (s *session) sendEnvelope(ctx context.Context, env protocol.Envelope) error {
 	b, err := json.Marshal(env)
 	if err != nil {
 		return err
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	return s.conn.Write(ctx, websocket.MessageText, b)
 }
@@ -86,8 +106,49 @@ func New(store *storage.Store, log *slog.Logger, pub Publisher, timeout time.Dur
 	}
 	return &Hub{
 		store: store, log: log, pub: pub, timeout: timeout, hooks: hooks,
-		sessions: map[string]*session{}, online: map[string]bool{},
+		devices: map[string]*device{}, sessions: map[string]*session{},
 	}
+}
+
+// Load загружает состояние теплиц из БД. Теплицам, которые были ONLINE до перезапуска сервера,
+// даётся один таймаут на переподключение: простой сервера — не вина теплицы.
+func (h *Hub) Load(ctx context.Context) error {
+	list, err := h.store.ListDevices(ctx)
+	if err != nil {
+		return err
+	}
+	now := storage.NowMS()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, d := range list {
+		if h.devices[d.UID] != nil {
+			continue // теплица уже успела подключиться — её состояние актуальнее
+		}
+		dev := &device{uid: d.UID, lastSeq: d.LastSeq}
+		dev.online.Store(d.Status == storage.StatusOnline)
+		dev.lastSeen.Store(d.LastSeenMS)
+		dev.persisted.Store(d.LastSeenMS)
+		if dev.online.Load() {
+			dev.lastSeen.Store(now)
+		}
+		h.devices[d.UID] = dev
+	}
+	return nil
+}
+
+// device возвращает состояние теплицы, создавая его по записи из БД.
+func (h *Hub) device(d *storage.Device) *device {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	dev := h.devices[d.UID]
+	if dev == nil {
+		dev = &device{uid: d.UID, lastSeq: d.LastSeq}
+		dev.online.Store(d.Status == storage.StatusOnline)
+		dev.lastSeen.Store(d.LastSeenMS)
+		dev.persisted.Store(d.LastSeenMS)
+		h.devices[d.UID] = dev
+	}
+	return dev
 }
 
 // ServeHTTP — endpoint GET /ws/device.
@@ -97,8 +158,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"требуется токен устройства"}`, http.StatusUnauthorized)
 		return
 	}
-	dev, err := h.store.DeviceByTokenHash(r.Context(), auth.HashDeviceToken(token))
+	d, err := h.store.DeviceByTokenHash(r.Context(), auth.HashDeviceToken(token))
 	if errors.Is(err, storage.ErrNotFound) {
+		h.log.Warn("подключение с неизвестным токеном устройства", "remote", r.RemoteAddr)
 		http.Error(w, `{"error":"неизвестный токен устройства"}`, http.StatusUnauthorized)
 		return
 	}
@@ -111,17 +173,24 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(1 << 20)
-	s := &session{uid: dev.UID, conn: conn, lastSeq: dev.LastSeq}
+	conn.SetReadLimit(readLimit)
+	s := &session{uid: d.UID, conn: conn, done: make(chan struct{})}
 
 	h.wg.Add(1)
 	defer h.wg.Done()
+	defer close(s.done)
 	h.mu.Lock()
 	old := h.sessions[s.uid]
 	h.sessions[s.uid] = s
 	h.mu.Unlock()
 	if old != nil {
-		old.conn.CloseNow() // новое подключение той же теплицы заменяет старое
+		// новое подключение той же теплицы заменяет старое; ждём, пока старое допишет своё,
+		// чтобы сообщения не обрабатывались двумя соединениями сразу
+		old.conn.CloseNow()
+		select {
+		case <-old.done:
+		case <-time.After(replaceTimeout):
+		}
 	}
 	defer func() {
 		h.mu.Lock()
@@ -132,14 +201,15 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		conn.CloseNow()
 	}()
 
+	dev := h.device(d)
 	h.log.Info("теплица подключилась", "uid", s.uid, "remote", r.RemoteAddr)
-	err = h.readLoop(r.Context(), s)
+	err = h.readLoop(r.Context(), s, dev)
 	h.log.Info("теплица отключилась", "uid", s.uid, "reason", err)
 }
 
-func (h *Hub) readLoop(ctx context.Context, s *session) error {
+func (h *Hub) readLoop(ctx context.Context, s *session, dev *device) error {
 	for {
-		// соединение, молчащее дольше таймаута, закрывает watchdog; здесь — страховка
+		// молчащее соединение закрывает watchdog; здесь — страховка
 		rctx, cancel := context.WithTimeout(ctx, 2*h.timeout+5*time.Second)
 		_, data, err := s.conn.Read(rctx)
 		cancel()
@@ -151,16 +221,29 @@ func (h *Hub) readLoop(ctx context.Context, s *session) error {
 			h.log.Warn("некорректный кадр от теплицы", "uid", s.uid, "err", err)
 			continue
 		}
-		if err := h.touch(ctx, s.uid); err != nil {
+		if err := h.touch(ctx, dev); err != nil {
 			return err
 		}
-		if err := h.handle(ctx, s, env); err != nil {
+		if err := h.handle(ctx, s, dev, env); err != nil {
 			return err
 		}
 	}
 }
 
-func (h *Hub) handle(ctx context.Context, s *session, env protocol.Envelope) error {
+// normalizeTS заменяет недостоверное время устройства временем сервера:
+// время из далёкого будущего «залипло» бы как последнее значение, а время до 2020 года —
+// признак сброшенных часов.
+func (h *Hub) normalizeTS(uid string, env *protocol.Envelope) {
+	now := storage.NowMS()
+	if env.TS > now+maxClockSkew.Milliseconds() || env.TS < minDeviceTS {
+		if env.TS != 0 {
+			h.log.Debug("время устройства недостоверно, взято время сервера", "uid", uid, "ts", env.TS)
+		}
+		env.TS = now
+	}
+}
+
+func (h *Hub) handle(ctx context.Context, s *session, dev *device, env protocol.Envelope) error {
 	switch env.Type {
 	case protocol.TypeHello:
 		var p protocol.HelloPayload
@@ -171,14 +254,21 @@ func (h *Hub) handle(ctx context.Context, s *session, env protocol.Envelope) err
 		if p.UID != "" && p.UID != s.uid {
 			h.log.Warn("uid в hello не совпадает с токеном", "token_uid", s.uid, "hello_uid", p.UID)
 		}
-		if err := h.store.UpdateDeviceHello(ctx, s.uid, p.SWVersion, p.FWVersion, p.ProtocolVersion); err != nil {
+		if p.ProtocolVersion != protocol.Version {
+			h.log.Warn("версия протокола устройства отличается от версии сервера",
+				"uid", s.uid, "device", p.ProtocolVersion, "server", protocol.Version)
+		}
+		if err := h.store.UpdateDeviceHello(ctx, s.uid, truncate(p.SWVersion, 64), truncate(p.FWVersion, 64), p.ProtocolVersion); err != nil {
 			return err
 		}
 		if h.hooks.Connected != nil {
 			h.hooks.Connected(ctx, s.uid)
 		}
 		// сообщаем устройству, что уже сохранено: оно не будет досылать лишнее
-		return s.send(ctx, protocol.TypeAck, protocol.AckPayload{UpToSeq: s.lastSeq})
+		dev.msgMu.Lock()
+		up := dev.lastSeq
+		dev.msgMu.Unlock()
+		return s.send(ctx, protocol.TypeAck, protocol.AckPayload{UpToSeq: up})
 
 	case protocol.TypePing:
 		return s.send(ctx, protocol.TypePong, nil)
@@ -191,45 +281,59 @@ func (h *Hub) handle(ctx context.Context, s *session, env protocol.Envelope) err
 		h.log.Warn("сообщение отброшено", "uid", s.uid, "type", env.Type, "seq", env.Seq)
 		return nil
 	}
-	if h.hooks.Message == nil {
-		return nil
-	}
-	if env.Seq > s.lastSeq { // иначе это повтор уже сохранённого сообщения — только подтверждаем
-		err := h.hooks.Message(ctx, s.uid, env)
-		if errors.Is(err, protocol.ErrInvalid) {
-			h.log.Warn("некорректное сообщение отброшено", "uid", s.uid, "type", env.Type, "seq", env.Seq, "err", err)
-		} else if err != nil {
-			return err // без ack: устройство пришлёт сообщение снова после переподключения
+	h.normalizeTS(s.uid, &env)
+
+	dev.msgMu.Lock()
+	if env.Seq > dev.lastSeq { // иначе это повтор уже сохранённого сообщения — только подтверждаем
+		if h.hooks.Message != nil {
+			err := h.hooks.Message(ctx, s.uid, env)
+			if errors.Is(err, protocol.ErrInvalid) {
+				h.log.Warn("некорректное сообщение отброшено", "uid", s.uid, "type", env.Type, "seq", env.Seq, "err", err)
+			} else if err != nil {
+				dev.msgMu.Unlock()
+				return err // без ack: устройство пришлёт сообщение снова после переподключения
+			}
 		}
-		if err := h.store.SetLastSeq(ctx, s.uid, env.Seq); err != nil {
+		now := storage.NowMS()
+		if err := h.store.MarkSeen(ctx, s.uid, env.Seq, now); err != nil {
+			dev.msgMu.Unlock()
 			return err
 		}
-		s.lastSeq = env.Seq
+		dev.lastSeq = env.Seq
+		dev.persisted.Store(now)
 	}
-	return s.send(ctx, protocol.TypeAck, protocol.AckPayload{UpToSeq: s.lastSeq})
+	up := dev.lastSeq
+	dev.msgMu.Unlock()
+	return s.send(ctx, protocol.TypeAck, protocol.AckPayload{UpToSeq: up})
 }
 
 // touch отмечает активность устройства и при необходимости переводит его в ONLINE.
-func (h *Hub) touch(ctx context.Context, uid string) error {
+func (h *Hub) touch(ctx context.Context, dev *device) error {
 	now := storage.NowMS()
-	if err := h.store.TouchDevice(ctx, uid, now); err != nil {
-		return err
-	}
-	h.mu.Lock()
-	was := h.online[uid]
-	h.online[uid] = true
-	h.mu.Unlock()
-	if was {
+	dev.lastSeen.Store(now)
+	if dev.online.Load() {
+		// ping и hello не пишут в БД каждый раз; сообщения с seq сохраняют время сами
+		if now-dev.persisted.Load() >= persistEvery.Milliseconds() {
+			dev.persisted.Store(now)
+			return h.store.TouchDevice(ctx, dev.uid, now)
+		}
 		return nil
 	}
-	if err := h.store.SetDeviceStatus(ctx, uid, storage.StatusOnline); err != nil {
+	dev.statusMu.Lock()
+	defer dev.statusMu.Unlock()
+	if dev.online.Load() {
+		return nil
+	}
+	if err := h.store.SetDeviceOnline(ctx, dev.uid, true, now); err != nil {
 		return err
 	}
-	h.log.Info("теплица ONLINE", "uid", uid)
+	dev.persisted.Store(now)
+	dev.online.Store(true)
+	h.log.Info("теплица ONLINE", "uid", dev.uid)
 	if h.hooks.Online != nil {
-		h.hooks.Online(ctx, uid)
+		h.hooks.Online(ctx, dev.uid)
 	}
-	h.publishStatus(uid, storage.StatusOnline, now)
+	h.publishStatus(dev.uid, storage.StatusOnline, now)
 	return nil
 }
 
@@ -241,13 +345,11 @@ func (h *Hub) publishStatus(uid, status string, lastSeen int64) {
 
 // Run — watchdog: переводит молчащие устройства в OFFLINE. Работает до отмены ctx.
 func (h *Hub) Run(ctx context.Context) {
-	interval := h.timeout / 4
-	if interval > time.Second {
-		interval = time.Second
+	if err := h.Load(ctx); err != nil && ctx.Err() == nil {
+		h.log.Error("загрузка состояния теплиц", "err", err)
 	}
-	if interval < 20*time.Millisecond {
-		interval = 20 * time.Millisecond
-	}
+	interval := min(h.timeout/4, time.Second)
+	interval = max(interval, 20*time.Millisecond)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -261,38 +363,48 @@ func (h *Hub) Run(ctx context.Context) {
 }
 
 func (h *Hub) checkStale(ctx context.Context) {
-	uids, err := h.store.StaleOnlineDevices(ctx, storage.NowMS()-h.timeout.Milliseconds())
-	if err != nil {
+	deadline := storage.NowMS() - h.timeout.Milliseconds()
+	h.mu.Lock()
+	var stale []*device
+	for _, dev := range h.devices {
+		if dev.online.Load() && dev.lastSeen.Load() < deadline {
+			stale = append(stale, dev)
+		}
+	}
+	h.mu.Unlock()
+	for _, dev := range stale {
+		h.markOffline(ctx, dev, deadline)
+	}
+}
+
+func (h *Hub) markOffline(ctx context.Context, dev *device, deadline int64) {
+	dev.statusMu.Lock()
+	defer dev.statusMu.Unlock()
+	if !dev.online.Load() || dev.lastSeen.Load() >= deadline {
+		return // пока ждали блокировку, теплица успела отозваться
+	}
+	lastSeen := dev.lastSeen.Load()
+	if err := h.store.SetDeviceOnline(ctx, dev.uid, false, lastSeen); err != nil {
 		if ctx.Err() == nil {
-			h.log.Error("watchdog", "err", err)
+			h.log.Error("watchdog", "uid", dev.uid, "err", err)
 		}
 		return
 	}
-	for _, uid := range uids {
-		if err := h.store.SetDeviceStatus(ctx, uid, storage.StatusOffline); err != nil {
-			h.log.Error("watchdog", "uid", uid, "err", err)
-			continue
-		}
-		h.mu.Lock()
-		h.online[uid] = false
-		h.mu.Unlock()
-		h.Disconnect(uid) // молчащее соединение бесполезно
-		h.log.Warn("теплица OFFLINE", "uid", uid, "timeout", h.timeout)
-		if h.hooks.Offline != nil {
-			h.hooks.Offline(ctx, uid)
-		}
-		dev, err := h.store.GetDevice(ctx, uid)
-		if err == nil {
-			h.publishStatus(uid, storage.StatusOffline, dev.LastSeenMS)
-		}
+	dev.online.Store(false)
+	h.Disconnect(dev.uid) // молчащее соединение бесполезно
+	h.log.Warn("теплица OFFLINE", "uid", dev.uid, "timeout", h.timeout)
+	if h.hooks.Offline != nil {
+		h.hooks.Offline(ctx, dev.uid)
 	}
+	h.publishStatus(dev.uid, storage.StatusOffline, lastSeen)
 }
 
 // IsConnected сообщает, есть ли у теплицы открытое соединение со статусом ONLINE.
 func (h *Hub) IsConnected(uid string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.sessions[uid] != nil && h.online[uid]
+	dev := h.devices[uid]
+	return h.sessions[uid] != nil && dev != nil && dev.online.Load()
 }
 
 // Send отправляет теплице сообщение сервера (command). ErrOffline — соединения нет.
@@ -329,4 +441,15 @@ func (h *Hub) Close() {
 	case <-done:
 	case <-time.After(5 * time.Second):
 	}
+}
+
+// truncate обрезает строку до n байт, не разрывая символ UTF-8.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && n < len(s) && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
 }

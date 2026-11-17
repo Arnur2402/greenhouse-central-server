@@ -113,6 +113,9 @@ type Service struct {
 	users  UserLookup
 }
 
+// MinSecretLen — минимальная длина JWT_SECRET: HS256 с коротким ключом подбирается перебором.
+const MinSecretLen = 32
+
 // New создаёт сервис. Пустой secret заменяется случайным (токены живут до перезапуска).
 func New(secret string, ttl time.Duration, users UserLookup) (*Service, error) {
 	if secret == "" {
@@ -120,6 +123,9 @@ func New(secret string, ttl time.Duration, users UserLookup) (*Service, error) {
 		if secret, err = RandomSecret(32); err != nil {
 			return nil, err
 		}
+	} else if len(secret) < MinSecretLen {
+		return nil, fmt.Errorf("JWT_SECRET короче %d символов: задайте длинный случайный секрет "+
+			"(например, openssl rand -hex 32) или не задавайте его вовсе", MinSecretLen)
 	}
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
@@ -129,6 +135,8 @@ func New(secret string, ttl time.Duration, users UserLookup) (*Service, error) {
 
 type claims struct {
 	Role string `json:"role"`
+	// TV — версия токенов пользователя на момент выдачи (см. storage.User.TokenVersion).
+	TV int64 `json:"tv"`
 	jwt.RegisteredClaims
 }
 
@@ -138,6 +146,7 @@ func (s *Service) IssueToken(u *storage.User) (token string, expiresAtMS int64, 
 	exp := now.Add(s.ttl)
 	token, err = jwt.NewWithClaims(jwt.SigningMethodHS256, claims{
 		Role: u.Role,
+		TV:   u.TokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   strconv.FormatInt(u.ID, 10),
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -147,39 +156,52 @@ func (s *Service) IssueToken(u *storage.User) (token string, expiresAtMS int64, 
 	return token, exp.UnixMilli(), err
 }
 
-// ParseToken проверяет подпись и срок действия, возвращает ID пользователя.
-func (s *Service) ParseToken(token string) (int64, error) {
+// Session — проверенный токен.
+type Session struct {
+	UserID       int64
+	TokenVersion int64
+	ExpiresAt    time.Time
+}
+
+// ParseToken проверяет подпись и срок действия токена.
+func (s *Service) ParseToken(token string) (Session, error) {
 	var c claims
 	_, err := jwt.ParseWithClaims(token, &c, func(*jwt.Token) (any, error) { return s.secret, nil },
 		jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 	if err != nil {
-		return 0, ErrUnauthorized
+		return Session{}, ErrUnauthorized
 	}
 	id, err := strconv.ParseInt(c.Subject, 10, 64)
 	if err != nil {
-		return 0, ErrUnauthorized
+		return Session{}, ErrUnauthorized
 	}
-	return id, nil
+	return Session{UserID: id, TokenVersion: c.TV, ExpiresAt: c.ExpiresAt.Time}, nil
 }
 
 // Authenticate определяет пользователя запроса. Пользователь каждый раз читается из БД:
-// удалённый пользователь и смена роли действуют сразу.
+// удаление, смена роли и смена пароля (отзыв токенов) действуют сразу.
 // allowQuery разрешает токен в параметре ?token= (нужно для WebSocket из браузера).
-func (s *Service) Authenticate(r *http.Request, allowQuery bool) (*storage.User, error) {
+func (s *Service) Authenticate(r *http.Request, allowQuery bool) (*storage.User, Session, error) {
 	token := BearerToken(r)
 	if token == "" && allowQuery {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {
-		return nil, ErrUnauthorized
+		return nil, Session{}, ErrUnauthorized
 	}
-	id, err := s.ParseToken(token)
+	sess, err := s.ParseToken(token)
 	if err != nil {
-		return nil, err
+		return nil, Session{}, err
 	}
-	u, err := s.users.GetUser(r.Context(), id)
+	u, err := s.users.GetUser(r.Context(), sess.UserID)
 	if errors.Is(err, storage.ErrNotFound) {
-		return nil, ErrUnauthorized
+		return nil, Session{}, ErrUnauthorized
 	}
-	return u, err
+	if err != nil {
+		return nil, Session{}, err
+	}
+	if u.TokenVersion != sess.TokenVersion {
+		return nil, Session{}, ErrUnauthorized // токен отозван сменой пароля или роли
+	}
+	return u, sess, nil
 }

@@ -159,29 +159,47 @@ func (a *App) Close() {
 	}
 }
 
-// Run слушает HTTP до отмены ctx, затем корректно останавливается.
+// Run слушает HTTP(S) до отмены ctx, затем корректно останавливается.
 func (a *App) Run(ctx context.Context) error {
+	// собственный контекст: фоновые задачи должны остановиться и тогда, когда сервер
+	// не смог запуститься (например, порт занят) — иначе Close ждал бы их вечно
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", a.cfg.HTTPAddr)
+	if err != nil {
+		a.Close()
+		return fmt.Errorf("адрес %s: %w", a.cfg.HTTPAddr, err)
+	}
 	a.Start(ctx)
 	srv := &http.Server{
-		Addr:              a.cfg.HTTPAddr,
 		Handler:           a.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second, // тела запросов маленькие; WebSocket после upgrade не затрагивается
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	errCh := make(chan error, 1)
-	go func() { errCh <- srv.ListenAndServe() }()
-	a.log.Info("сервер запущен", "addr", a.cfg.HTTPAddr, "version", config.Version)
+	go func() {
+		if a.cfg.TLSEnabled() {
+			errCh <- srv.ServeTLS(ln, a.cfg.TLSCertFile, a.cfg.TLSKeyFile)
+		} else {
+			errCh <- srv.Serve(ln)
+		}
+	}()
+	a.log.Info("сервер запущен", "addr", ln.Addr().String(), "tls", a.cfg.TLSEnabled(), "version", config.Version)
 
-	var err error
 	select {
 	case err = <-errCh:
 	case <-ctx.Done():
 		a.log.Info("остановка…")
-		shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if e := srv.Shutdown(shCtx); e != nil {
-			a.log.Warn("shutdown", "err", e)
-		}
+	}
+	cancel()
+	shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shCancel()
+	if e := srv.Shutdown(shCtx); e != nil {
+		a.log.Warn("shutdown", "err", e)
 	}
 	a.Close()
 	if errors.Is(err, http.ErrServerClosed) {

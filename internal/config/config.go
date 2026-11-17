@@ -25,7 +25,12 @@ type Config struct {
 	CommandTimeout time.Duration // COMMAND_TIMEOUT
 	RetentionDays  int           // RETENTION_DAYS
 	LogLevel       slog.Level    // LOG_LEVEL: debug|info|warn|error
+	TLSCertFile    string        // TLS_CERT_FILE — включает HTTPS вместе с TLS_KEY_FILE
+	TLSKeyFile     string        // TLS_KEY_FILE
 }
+
+// TLSEnabled — сервер работает по HTTPS.
+func (c Config) TLSEnabled() bool { return c.TLSCertFile != "" && c.TLSKeyFile != "" }
 
 func Load() (Config, error) {
 	c := Config{
@@ -35,6 +40,11 @@ func Load() (Config, error) {
 		AdminLogin:    Str("ADMIN_LOGIN", "admin"),
 		AdminPassword: Str("ADMIN_PASSWORD", ""),
 		CORSOrigins:   List("CORS_ORIGINS"),
+		TLSCertFile:   Str("TLS_CERT_FILE", ""),
+		TLSKeyFile:    Str("TLS_KEY_FILE", ""),
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return c, fmt.Errorf("TLS_CERT_FILE и TLS_KEY_FILE задаются вместе")
 	}
 	var err error
 	if c.JWTTTL, err = Duration("JWT_TTL", 24*time.Hour); err != nil {

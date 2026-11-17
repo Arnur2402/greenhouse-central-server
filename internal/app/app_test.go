@@ -15,7 +15,10 @@ import (
 	"central-server/internal/config"
 )
 
-const testAdminPassword = "admin12345"
+const (
+	testAdminPassword = "admin12345"
+	testSecret        = "test-secret-test-secret-test-secret"
+)
 
 // testEnv — сервер на временной БД с короткими таймаутами.
 type testEnv struct {
@@ -29,7 +32,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	cfg := config.Config{
 		DBPath:         filepath.Join(t.TempDir(), "test.db"),
-		JWTSecret:      "test-secret",
+		JWTSecret:      testSecret,
 		JWTTTL:         time.Hour,
 		AdminLogin:     "admin",
 		AdminPassword:  testAdminPassword,

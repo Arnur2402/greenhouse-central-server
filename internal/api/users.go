@@ -24,7 +24,7 @@ type userHandler func(w http.ResponseWriter, r *http.Request, u *storage.User)
 // authed требует авторизацию; если roles заданы — одну из этих ролей.
 func (a *API) authed(h userHandler, roles ...string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, err := a.Auth.Authenticate(r, false)
+		u, _, err := a.Auth.Authenticate(r, false)
 		if errors.Is(err, auth.ErrUnauthorized) {
 			writeError(w, http.StatusUnauthorized, "требуется авторизация")
 			return
@@ -65,10 +65,28 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	u, err := a.Store.GetUserByLogin(r.Context(), strings.TrimSpace(req.Login))
-	if errors.Is(err, storage.ErrNotFound) {
-		auth.CheckPassword(dummyHash, req.Password)
+	req.Login = strings.TrimSpace(req.Login)
+
+	// защита от подбора пароля: неудачные попытки ограничены на пару «адрес + логин» и на адрес
+	ip := clientIP(r)
+	accountKey := ip + "\x00" + strings.ToLower(req.Login)
+	okAccount, retry1 := a.loginPerAccount.Allow(accountKey)
+	okIP, retry2 := a.loginPerIP.Allow(ip)
+	if !okAccount || !okIP {
+		tooMany(w, max(retry1, retry2), "слишком много неудачных попыток входа, попробуйте позже")
+		return
+	}
+	fail := func() {
+		a.loginPerAccount.Take(accountKey)
+		a.loginPerIP.Take(ip)
+		a.Log.Warn("неудачный вход", "login", req.Login, "ip", ip)
 		writeError(w, http.StatusUnauthorized, "неверный логин или пароль")
+	}
+
+	u, err := a.Store.GetUserByLogin(r.Context(), req.Login)
+	if errors.Is(err, storage.ErrNotFound) {
+		auth.CheckPassword(dummyHash, req.Password) // время ответа не выдаёт, есть ли такой логин
+		fail()
 		return
 	}
 	if err != nil {
@@ -76,7 +94,7 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.CheckPassword(u.PasswordHash, req.Password) {
-		writeError(w, http.StatusUnauthorized, "неверный логин или пароль")
+		fail()
 		return
 	}
 	token, exp, err := a.Auth.IssueToken(u)

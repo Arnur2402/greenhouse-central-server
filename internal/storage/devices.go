@@ -91,18 +91,20 @@ func (s *Store) SetDeviceMode(ctx context.Context, uid, mode string) error {
 	return affected(s.db.ExecContext(ctx, `UPDATE devices SET mode = ? WHERE uid = ?`, mode, uid))
 }
 
-func (s *Store) SetLastSeq(ctx context.Context, uid string, seq int64) error {
-	return affected(s.db.ExecContext(ctx, `UPDATE devices SET last_seq = ? WHERE uid = ?`, seq, uid))
+// MarkSeen одной записью сохраняет последний обработанный seq и время активности устройства.
+func (s *Store) MarkSeen(ctx context.Context, uid string, seq, seenMS int64) error {
+	return affected(s.db.ExecContext(ctx,
+		`UPDATE devices SET last_seq = ?, last_seen_ms = ? WHERE uid = ?`, seq, seenMS, uid))
 }
 
-// StaleOnlineDevices — устройства со статусом ONLINE, молчащие с момента раньше beforeMS.
-func (s *Store) StaleOnlineDevices(ctx context.Context, beforeMS int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT uid FROM devices WHERE status = ? AND last_seen_ms < ?`, StatusOnline, beforeMS)
-	return collect(rows, err, func(sc scanner) (string, error) {
-		var uid string
-		return uid, sc.Scan(&uid)
-	})
+// SetDeviceOnline меняет статус и время активности одной записью.
+func (s *Store) SetDeviceOnline(ctx context.Context, uid string, online bool, seenMS int64) error {
+	status := StatusOffline
+	if online {
+		status = StatusOnline
+	}
+	return affected(s.db.ExecContext(ctx,
+		`UPDATE devices SET status = ?, last_seen_ms = MAX(last_seen_ms, ?) WHERE uid = ?`, status, seenMS, uid))
 }
 
 // ---- состояние каналов ----

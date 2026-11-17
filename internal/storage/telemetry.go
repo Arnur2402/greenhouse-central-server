@@ -14,6 +14,13 @@ type TelemetryRow struct {
 	TS     int64                             `json:"ts"`
 	Seq    int64                             `json:"seq"`
 	Values map[string]protocol.PhysicalValue `json:"values"`
+	// Derived — вычисляемые величины (VPD); в БД не хранятся.
+	Derived map[string]protocol.PhysicalValue `json:"derived,omitempty"`
+}
+
+// NewTelemetryRow собирает кадр и вычисляет производные величины.
+func NewTelemetryRow(ts, seq int64, values map[string]protocol.PhysicalValue) TelemetryRow {
+	return TelemetryRow{TS: ts, Seq: seq, Values: values, Derived: protocol.Derive(values)}
 }
 
 var telemetryFieldCols = func() string {
@@ -94,7 +101,41 @@ func scanTelemetry(sc scanner) (TelemetryRow, error) {
 		}
 		row.Values[f.Name] = pv
 	}
+	row.Derived = protocol.Derive(row.Values)
 	return row, nil
+}
+
+// LatestTelemetryAll возвращает последний кадр каждой теплицы: uid → кадр.
+// Один запрос вместо запроса на каждую теплицу; использует индекс (device_uid, ts).
+func (s *Store) LatestTelemetryAll(ctx context.Context) (map[string]TelemetryRow, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT device_uid, ts, seq, `+telemetryFieldCols+`, quality_json FROM telemetry
+		 WHERE id IN (SELECT (SELECT t.id FROM telemetry t WHERE t.device_uid = d.uid ORDER BY t.ts DESC LIMIT 1)
+		              FROM devices d)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]TelemetryRow{}
+	for rows.Next() {
+		var uid string
+		row, err := scanTelemetry(prefixScanner{rows, &uid})
+		if err != nil {
+			return nil, err
+		}
+		out[uid] = row
+	}
+	return out, rows.Err()
+}
+
+// prefixScanner читает первую колонку в prefix, остальные отдаёт дальше.
+type prefixScanner struct {
+	sc     scanner
+	prefix any
+}
+
+func (p prefixScanner) Scan(dest ...any) error {
+	return p.sc.Scan(append([]any{p.prefix}, dest...)...)
 }
 
 // LatestTelemetry возвращает последний кадр теплицы или nil.
@@ -161,13 +202,28 @@ func (s *Store) StreamTelemetry(ctx context.Context, uid string, from, to int64,
 	return rows.Err()
 }
 
-// DeleteTelemetryBefore удаляет телеметрию старше beforeMS и возвращает число удалённых строк.
+// retentionBatch — сколько строк удаляется за одну транзакцию: длинная блокировка записи
+// задерживала бы приём телеметрии от теплиц.
+const retentionBatch = 5000
+
+// DeleteTelemetryBefore удаляет телеметрию старше beforeMS порциями и возвращает число удалённых строк.
 func (s *Store) DeleteTelemetryBefore(ctx context.Context, beforeMS int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM telemetry WHERE ts < ?`, beforeMS)
-	if err != nil {
-		return 0, err
+	var total int64
+	for {
+		res, err := s.db.ExecContext(ctx,
+			`DELETE FROM telemetry WHERE id IN (SELECT id FROM telemetry WHERE ts < ? LIMIT ?)`, beforeMS, retentionBatch)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < retentionBatch || ctx.Err() != nil {
+			return total, ctx.Err()
+		}
 	}
-	return res.RowsAffected()
 }
 
 // ---- события ----
