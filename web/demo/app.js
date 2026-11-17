@@ -20,7 +20,7 @@ const S = {
 
 const CARD_FIELDS = ['temp_in', 'rh_in', 'soil_moisture', 'water_level', 'ppfd'];
 const SHORT = { temp_in: 'Температура', rh_in: 'Влажность', soil_moisture: 'Субстрат', water_level: 'Вода в баке', ppfd: 'Свет (PPFD)' };
-const DECIMALS = { co2: 0, air_quality: 0, ppfd: 0, o2: 2, r_fr: 2, soil_ph: 2, soil_ec: 2, v_main: 2 };
+const DECIMALS = { co2: 0, air_quality: 0, ppfd: 0, o2: 2, r_fr: 2, soil_ph: 2, soil_ec: 2, v_main: 2, vpd: 2 };
 const QUALITY = { STALE: 'устарело', SENSOR_ERROR: 'ошибка датчика' };
 const ALARMS = {
   LEAK: 'Протечка', LOW_WATER: 'Мало воды в баке', BROWNOUT: 'Просадка питания', SENSOR_ERROR: 'Ошибка датчика',
@@ -34,7 +34,12 @@ const STATUSES = {
   SENT: 'отправлена', APPLIED: 'выполнена', REJECTED: 'отклонена', PENDING_OFFLINE: 'теплица офлайн',
   EXPIRED: 'не доставлена', TIMEOUT: 'нет ответа',
 };
-const MODES = ['IDLE', 'MANUAL', 'AUTO'];
+// режимы, которые роль может включить (сервер проверяет то же самое)
+const MODES_BY_ROLE = {
+  STUDENT: ['IDLE', 'MANUAL', 'AUTO'],
+  TEACHER: ['IDLE', 'MANUAL', 'AUTO', 'EXPERIMENT'],
+  ENGINEER: ['IDLE', 'MANUAL', 'AUTO', 'EXPERIMENT', 'SERVICE'],
+};
 
 // ---------- сервер ----------
 
@@ -92,7 +97,7 @@ async function start() {
   const me = await api('GET', '/api/auth/me');
   S.user = me.user;
   S.meta = await api('GET', '/api/meta');
-  S.fields = new Map(S.meta.fields.map((f) => [f.name, f]));
+  S.fields = new Map([...S.meta.fields, ...(S.meta.derived || [])].map((f) => [f.name, f]));
   await loadAll();
   $('#who').textContent = `${S.user.full_name || S.user.login} · ${S.user.role}`;
   $('#login').classList.add('hidden');
@@ -122,9 +127,14 @@ function connectLive() {
   ws.onmessage = (ev) => {
     try { onLive(JSON.parse(ev.data)); } catch (e) { console.error(e); }
   };
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
     setLive(false);
     if (S.stopped) return;
+    if (ev.code === 1008) { // сервер закрыл: токен истёк или отозван
+      logout();
+      $('#login-error').textContent = 'Сессия завершена, войдите снова';
+      return;
+    }
     setTimeout(connectLive, S.wsRetry);
     S.wsRetry = Math.min(S.wsRetry * 2, 15000);
   };
@@ -147,8 +157,12 @@ function onLive(m) {
     case 'device_status':
       g.status = d.status;
       g.last_seen = d.last_seen;
+      g.channels_stale = d.status !== 'ONLINE';
+      if (open) renderChannels(g);
       break;
     case 'telemetry':
+      // досланные после обрыва кадры старше уже показанного — последним значением не считаются
+      if (g.latest && d.ts < g.latest.ts) return;
       g.latest = d;
       g.last_seen = m.ts;
       if (open) renderReadings(g);
@@ -283,6 +297,7 @@ async function openDetail(uid) {
   S.selected = uid;
   S.events = [];
   S.commands = [];
+  S.dli = null;
   const g = S.gh.get(uid);
   const channels = S.meta.channels;
   $('#detail').innerHTML = `
@@ -292,6 +307,7 @@ async function openDetail(uid) {
     <section><h4>Режим</h4><div class="modes" id="d-modes"></div>
       <div class="sub" style="margin-top:8px">Ручные команды теплица принимает только в режиме MANUAL.</div></section>
     <section><h4>Каналы: запрошено / подтверждено</h4>
+      <div class="sub hidden" id="d-stale" style="margin-bottom:8px">Теплица не на связи: показано последнее известное состояние, команды не будут выполнены.</div>
       ${channels.map((c) => `
         <div class="channel" data-ch="${c.id}">
           <span class="name">${esc(c.title)}</span><span class="vals" id="d-vals-${c.id}"></span>
@@ -313,15 +329,17 @@ async function openDetail(uid) {
 async function refreshDetail() {
   const uid = S.selected;
   try {
-    const [g, events, commands] = await Promise.all([
+    const [g, events, commands, dli] = await Promise.all([
       api('GET', `/api/greenhouses/${uid}`),
       api('GET', `/api/greenhouses/${uid}/events?limit=30`),
       api('GET', `/api/greenhouses/${uid}/commands?limit=15`),
+      api('GET', `/api/greenhouses/${uid}/dli`),
     ]);
     if (S.selected !== uid) return;
     S.gh.set(uid, g);
     S.events = events;
     S.commands = commands;
+    S.dli = dli;
     renderCard(g); renderHead(g); renderAlarms(g); renderModes(g); renderChannels(g); renderReadings(g);
     renderCommands(); renderEvents();
   } catch (e) {
@@ -351,18 +369,22 @@ function renderAlarms(g) {
 }
 
 function renderModes(g) {
-  const modes = S.user.role === 'STUDENT' ? MODES : [...MODES, 'SERVICE'];
+  const modes = MODES_BY_ROLE[S.user.role] || [];
   $('#d-modes').innerHTML = modes.map((m) =>
     `<button type="button" data-mode="${m}" class="${g.mode === m ? 'active' : ''}">${m}</button>`).join('') +
     (modes.includes(g.mode) ? '' : ` <span class="badge mode-${esc(g.mode)}">${esc(g.mode || '—')}</span>`);
 }
 
 function renderChannels(g) {
+  // теплица не на связи: состояние каналов — последнее известное, а не текущее
+  const stale = g.channels_stale || g.status !== 'ONLINE';
+  $('#d-stale').classList.toggle('hidden', !stale);
   for (const c of S.meta.channels) {
     const st = (g.channels || {})[c.id] || {};
     const differ = st.requested !== st.confirmed;
-    $(`#d-vals-${c.id}`).innerHTML =
-      `запрошено <b>${channelText(c.id, st.requested)}</b> · подтверждено <b class="${differ ? 'diff' : ''}">${channelText(c.id, st.confirmed)}</b>`;
+    $(`#d-vals-${c.id}`).innerHTML = stale
+      ? `<span class="bad">последнее известное: ${channelText(c.id, st.confirmed)}</span>`
+      : `запрошено <b>${channelText(c.id, st.requested)}</b> · подтверждено <b class="${differ ? 'diff' : ''}">${channelText(c.id, st.confirmed)}</b>`;
     const bar = $(`#d-bar-${c.id}`);
     if (bar) bar.style.width = ((st.confirmed || 0) / c.max * 100) + '%';
     const slider = $(`.channel[data-ch="${c.id}"] input[type=range]`);
@@ -372,8 +394,21 @@ function renderChannels(g) {
 
 function renderReadings(g) {
   const values = (g.latest && g.latest.values) || {};
+  const derived = (g.latest && g.latest.derived) || {};
   $('#d-readings').innerHTML = S.meta.fields.map((f) =>
-    `<div><dt>${esc(f.title)}</dt><dd>${value(f.name, values[f.name])}</dd></div>`).join('');
+    `<div><dt>${esc(f.title)}</dt><dd>${value(f.name, values[f.name])}</dd></div>`).join('') +
+    (S.meta.derived || []).map((f) =>
+      `<div><dt>${esc(f.title)}</dt><dd>${value(f.name, derived[f.name])}</dd></div>`).join('') +
+    `<div><dt>DLI за 24 ч</dt><dd id="d-dli"><span class="bad">…</span></dd></div>`;
+  renderDLI();
+}
+
+function renderDLI() {
+  const el = $('#d-dli');
+  if (!el || !S.dli) return;
+  const d = S.dli;
+  el.innerHTML = `${d.dli_mol_m2.toFixed(2)} <small>моль/м²</small>` +
+    (d.complete ? '' : ` <span class="bad">неполный: данные за ${Math.round(d.coverage * 100)} %</span>`);
 }
 
 function renderCommands() {
@@ -387,7 +422,8 @@ function renderCommands() {
 
 function renderEvents() {
   $('#d-events').innerHTML = S.events.length ? S.events.map((e) => {
-    const data = e.data && Object.keys(e.data).length ? Object.entries(e.data).map(([k, v]) => `${k}: ${v}`).join(', ') : '';
+    const obj = e.data && typeof e.data === 'object' && !Array.isArray(e.data) ? e.data : {};
+    const data = Object.entries(obj).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', ');
     return `<li><time>${time(e.ts)}</time><span class="grow">${esc(EVENTS[e.kind] || e.kind)}
       ${data ? `<span class="sub">(${esc(data)})</span>` : ''}</span></li>`;
   }).join('') : '<span class="muted">Событий нет.</span>';

@@ -100,7 +100,7 @@ SIM_ADMIN_PASSWORD=admin12345 go run ./cmd/simulator -provision
 |---|---|---|
 | `HTTP_ADDR` | `:8080` | адрес HTTP |
 | `DB_PATH` | `data/central.db` | файл SQLite |
-| `JWT_SECRET` | случайный | секрет подписи токенов пользователей |
+| `JWT_SECRET` | случайный | секрет подписи токенов пользователей, не короче 32 символов (`openssl rand -hex 32`) |
 | `JWT_TTL` | `24h` | срок жизни токена |
 | `ADMIN_LOGIN` | `admin` | логин первого ENGINEER (создаётся, если пользователей нет) |
 | `ADMIN_PASSWORD` | случайный, печатается в лог | пароль первого ENGINEER |
@@ -109,6 +109,10 @@ SIM_ADMIN_PASSWORD=admin12345 go run ./cmd/simulator -provision
 | `COMMAND_TIMEOUT` | `10s` | ожидание ответа теплицы на команду |
 | `RETENTION_DAYS` | `365` | срок хранения телеметрии |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | — | включают HTTPS (и WSS для теплиц); задаются вместе |
+
+При доступе к серверу из-за пределов лаборатории включите HTTPS (`TLS_CERT_FILE`/`TLS_KEY_FILE` или обратный прокси):
+токены пользователей и теплиц передаются в каждом запросе.
 
 ## Конфигурация симулятора
 

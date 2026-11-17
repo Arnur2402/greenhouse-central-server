@@ -48,16 +48,25 @@ func (s *Service) HandleTelemetry(ctx context.Context, uid string, env protocol.
 		return err
 	}
 	values := p.Physical()
+	if len(values) == 0 {
+		return fmt.Errorf("%w: в кадре нет ни одного известного поля", protocol.ErrInvalid)
+	}
 	ts := messageTS(env)
 	inserted, err := s.store.InsertTelemetry(ctx, uid, ts, env.Seq, values)
 	if err != nil {
 		return err
 	}
 	if inserted {
-		s.publish(uid, "telemetry", storage.TelemetryRow{TS: ts, Seq: env.Seq, Values: values})
+		s.publish(uid, "telemetry", storage.NewTelemetryRow(ts, env.Seq, values))
 	}
 	return nil
 }
+
+// Ограничения на строки и данные от устройства: БД не должна раздуваться от одного сообщения.
+const (
+	maxKindLen  = 64
+	maxEventLen = 8 << 10
+)
 
 // HandleState сохраняет режим теплицы и состояние каналов requested/confirmed.
 func (s *Service) HandleState(ctx context.Context, uid string, env protocol.Envelope) error {
@@ -68,19 +77,22 @@ func (s *Service) HandleState(ctx context.Context, uid string, env protocol.Enve
 	if !protocol.ValidMode(p.Mode) {
 		return fmt.Errorf("%w: неизвестный режим %q", protocol.ErrInvalid, p.Mode)
 	}
-	if err := s.store.SetDeviceMode(ctx, uid, p.Mode); err != nil {
-		return err
-	}
-	now := storage.NowMS()
 	channels := map[string]protocol.ChannelState{}
 	for id, st := range p.Channels {
-		if _, ok := protocol.Channel(id); !ok {
+		c, ok := protocol.Channel(id)
+		if !ok {
 			continue // неизвестный канал пропускаем
 		}
-		if err := s.store.SetChannelState(ctx, uid, id, st.Requested, st.Confirmed, now); err != nil {
-			return err
+		if st.Requested < c.Min || st.Requested > c.Max || st.Confirmed < c.Min || st.Confirmed > c.Max {
+			s.log.Warn("значение канала вне диапазона, канал пропущен", "uid", uid, "channel", id,
+				"requested", st.Requested, "confirmed", st.Confirmed)
+			continue
 		}
 		channels[id] = st
+	}
+	// режим и все каналы — одной транзакцией
+	if err := s.store.SetState(ctx, uid, p.Mode, channels, storage.NowMS()); err != nil {
+		return err
 	}
 	s.publish(uid, "state", map[string]any{"ts": messageTS(env), "mode": p.Mode, "channels": channels})
 	return nil
@@ -92,8 +104,11 @@ func (s *Service) HandleEvent(ctx context.Context, uid string, env protocol.Enve
 	if err := env.Decode(&p); err != nil {
 		return err
 	}
-	if p.Kind == "" {
-		return fmt.Errorf("%w: событие без kind", protocol.ErrInvalid)
+	if p.Kind == "" || len(p.Kind) > maxKindLen {
+		return fmt.Errorf("%w: kind события пустой или длиннее %d байт", protocol.ErrInvalid, maxKindLen)
+	}
+	if len(p.Data) > maxEventLen {
+		return fmt.Errorf("%w: data события больше %d байт", protocol.ErrInvalid, maxEventLen)
 	}
 	ts := messageTS(env)
 	inserted, err := s.store.InsertEvent(ctx, uid, ts, env.Seq, p.Kind, p.Data)

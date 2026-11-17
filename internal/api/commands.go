@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"central-server/internal/commands"
 	"central-server/internal/storage"
@@ -16,6 +17,10 @@ func (a *API) registerCommandRoutes() {
 // createCommand — команда каналу {"channel": "LIGHT_W", "value": 500} или смена режима {"mode": "MANUAL"}.
 // Ответ 202: команда принята сервером; её судьбу показывает поле status.
 func (a *API) createCommand(w http.ResponseWriter, r *http.Request, u *storage.User) {
+	if ok, retry := a.commandsPerUser.TakeIfAllowed(strconv.FormatInt(u.ID, 10)); !ok {
+		tooMany(w, retry, "слишком много команд, подождите")
+		return
+	}
 	dev, ok := a.greenhouse(w, r, u)
 	if !ok {
 		return

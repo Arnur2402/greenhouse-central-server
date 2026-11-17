@@ -7,6 +7,7 @@ import (
 
 	"central-server/internal/auth"
 	"central-server/internal/storage"
+	"central-server/internal/telemetry"
 	"central-server/pkg/protocol"
 )
 
@@ -16,6 +17,7 @@ func (a *API) registerGreenhouseRoutes() {
 	a.mux.Handle("GET /api/greenhouses/{uid}", a.authed(a.getGreenhouse))
 	a.mux.Handle("GET /api/greenhouses/{uid}/telemetry", a.authed(a.telemetryHistory))
 	a.mux.Handle("GET /api/greenhouses/{uid}/events", a.authed(a.listEvents))
+	a.mux.Handle("GET /api/greenhouses/{uid}/dli", a.authed(a.dli))
 	a.mux.Handle("PUT /api/greenhouses/{uid}/assignment", a.authed(a.setAssignment, auth.RoleTeacher, auth.RoleEngineer))
 	a.mux.Handle("GET /api/alarms", a.authed(a.listAlarms))
 }
@@ -35,6 +37,7 @@ func (a *API) meta(w http.ResponseWriter, r *http.Request, _ *storage.User) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"fields":      fields,
+		"derived":     protocol.DerivedFields,
 		"channels":    protocol.Channels,
 		"modes":       protocol.Modes,
 		"alarm_codes": protocol.AlarmCodes,
@@ -81,31 +84,48 @@ type greenhouseView struct {
 	Latest       *storage.TelemetryRow           `json:"latest"`
 	Student      *studentBrief                   `json:"student"`
 	Channels     map[string]storage.ChannelState `json:"channels,omitempty"`
+	// ChannelsStale — теплица не на связи: состояние каналов последнее известное, а не текущее.
+	ChannelsStale bool `json:"channels_stale"`
 }
 
-func (a *API) greenhouseView(r *http.Request, dev storage.Device, withChannels bool) (*greenhouseView, error) {
+// greenhouseViews собирает карточки теплиц тремя запросами на весь список, а не тремя на каждую теплицу.
+func (a *API) greenhouseViews(r *http.Request, devices []storage.Device) ([]*greenhouseView, error) {
 	ctx := r.Context()
-	v := &greenhouseView{Device: dev}
-	var err error
-	if v.ActiveAlarms, err = a.Store.ListAlarms(ctx, storage.AlarmFilter{ActiveOnly: true, UIDs: []string{dev.UID}}); err != nil {
-		return nil, err
+	uids := make([]string, len(devices))
+	for i, d := range devices {
+		uids[i] = d.UID
 	}
-	if v.Latest, err = a.Store.LatestTelemetry(ctx, dev.UID); err != nil {
-		return nil, err
-	}
-	student, err := a.Store.AssignedUser(ctx, dev.UID)
+	alarms, err := a.Store.ListAlarms(ctx, storage.AlarmFilter{ActiveOnly: true, UIDs: uids})
 	if err != nil {
 		return nil, err
 	}
-	if student != nil {
-		v.Student = &studentBrief{ID: student.ID, Login: student.Login, FullName: student.FullName}
+	latest, err := a.Store.LatestTelemetryAll(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if withChannels {
-		if v.Channels, err = a.Store.ChannelStates(ctx, dev.UID); err != nil {
-			return nil, err
+	students, err := a.Store.Assignments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byUID := map[string][]storage.Alarm{}
+	for _, al := range alarms {
+		byUID[al.DeviceUID] = append(byUID[al.DeviceUID], al)
+	}
+	out := make([]*greenhouseView, 0, len(devices))
+	for _, d := range devices {
+		v := &greenhouseView{Device: d, ActiveAlarms: byUID[d.UID], ChannelsStale: d.Status != storage.StatusOnline}
+		if v.ActiveAlarms == nil {
+			v.ActiveAlarms = []storage.Alarm{}
 		}
+		if row, ok := latest[d.UID]; ok {
+			v.Latest = &row
+		}
+		if s, ok := students[d.UID]; ok {
+			v.Student = &studentBrief{ID: s.ID, Login: s.Login, FullName: s.FullName}
+		}
+		out = append(out, v)
 	}
-	return v, nil
+	return out, nil
 }
 
 func (a *API) listGreenhouses(w http.ResponseWriter, r *http.Request, u *storage.User) {
@@ -132,14 +152,10 @@ func (a *API) listGreenhouses(w http.ResponseWriter, r *http.Request, u *storage
 		}
 		devices = filtered
 	}
-	out := make([]*greenhouseView, 0, len(devices))
-	for _, d := range devices {
-		v, err := a.greenhouseView(r, d, false)
-		if err != nil {
-			a.serverError(w, r, err)
-			return
-		}
-		out = append(out, v)
+	out, err := a.greenhouseViews(r, devices)
+	if err != nil {
+		a.serverError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -149,8 +165,13 @@ func (a *API) getGreenhouse(w http.ResponseWriter, r *http.Request, u *storage.U
 	if !ok {
 		return
 	}
-	v, err := a.greenhouseView(r, *dev, true)
+	views, err := a.greenhouseViews(r, []storage.Device{*dev})
 	if err != nil {
+		a.serverError(w, r, err)
+		return
+	}
+	v := views[0]
+	if v.Channels, err = a.Store.ChannelStates(r.Context(), dev.UID); err != nil {
 		a.serverError(w, r, err)
 		return
 	}
@@ -163,8 +184,8 @@ func period(w http.ResponseWriter, r *http.Request, defSpanMS int64) (from, to i
 	if err == nil {
 		from, err = queryInt64(r, "from", to-defSpanMS)
 	}
-	if err == nil && from > to {
-		err = errors.New("from должен быть не больше to")
+	if err == nil && (from < 0 || from > to) {
+		err = errors.New("нужно 0 ≤ from ≤ to")
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -251,6 +272,37 @@ func (a *API) telemetryHistory(w http.ResponseWriter, r *http.Request, u *storag
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_uid": dev.UID, "from": from, "to": to, "step": step,
 		"fields": fields, "count": len(rows), "points": rows,
+		// true — точек больше лимита, показан только начало периода: увеличьте step или сузьте период
+		"truncated": len(rows) >= maxHistoryPoints,
+	})
+}
+
+// dli — суточный интеграл света (DLI) по валидным значениям PPFD за период (по умолчанию последние сутки).
+// Пропуски данных не заполняются: неполнота видна по coverage и complete.
+func (a *API) dli(w http.ResponseWriter, r *http.Request, u *storage.User) {
+	dev, ok := a.greenhouse(w, r, u)
+	if !ok {
+		return
+	}
+	from, to, ok := period(w, r, 24*3600_000)
+	if !ok {
+		return
+	}
+	acc := telemetry.NewDLI(from, to, telemetry.DLIMaxGap)
+	err := a.Store.StreamTelemetry(r.Context(), dev.UID, from, to, func(row storage.TelemetryRow) error {
+		pv := row.Values["ppfd"]
+		v, valid := pv.Value.(float64)
+		acc.Add(row.TS, v, valid && pv.Quality == protocol.QualityValid)
+		return nil
+	})
+	if err != nil {
+		a.serverError(w, r, err)
+		return
+	}
+	res := acc.Result()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_uid": dev.UID, "from": from, "to": to,
+		"dli_mol_m2": res.MolPerM2, "covered_ms": res.CoveredMS, "coverage": res.Coverage, "complete": res.Complete,
 	})
 }
 

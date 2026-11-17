@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+
+	"central-server/pkg/protocol"
 )
 
 const (
@@ -123,6 +125,28 @@ func (s *Store) SetChannelState(ctx context.Context, uid, channel string, reques
 		   requested = excluded.requested, confirmed = excluded.confirmed, updated_at = excluded.updated_at`,
 		uid, channel, requested, confirmed, nowMS)
 	return err
+}
+
+// SetState одной транзакцией записывает режим теплицы и состояние её каналов (сообщение state).
+func (s *Store) SetState(ctx context.Context, uid, mode string, channels map[string]protocol.ChannelState, nowMS int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := affected(tx.ExecContext(ctx, `UPDATE devices SET mode = ? WHERE uid = ?`, mode, uid)); err != nil {
+		return err
+	}
+	for ch, st := range channels {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO channel_state (device_uid, channel, requested, confirmed, updated_at) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (device_uid, channel) DO UPDATE SET
+			   requested = excluded.requested, confirmed = excluded.confirmed, updated_at = excluded.updated_at`,
+			uid, ch, st.Requested, st.Confirmed, nowMS); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // SetChannelRequested записывает только запрошенное значение (команда отправлена теплице).

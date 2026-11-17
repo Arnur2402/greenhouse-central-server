@@ -5,10 +5,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"central-server/internal/storage"
 	"central-server/pkg/protocol"
 )
+
+const maxMessageLen = 500
 
 // Publisher рассылает события браузерам (реализует livehub.Hub).
 type Publisher interface {
@@ -46,6 +49,9 @@ func (s *Service) HandleDevice(ctx context.Context, uid string, env protocol.Env
 	}
 	if !p.Active {
 		return s.close(ctx, uid, p.Code, ts)
+	}
+	if len(p.Message) > maxMessageLen {
+		p.Message = strings.ToValidUTF8(p.Message[:maxMessageLen], "") // не раздуваем БД
 	}
 	if !protocol.ValidSeverity(p.Severity) {
 		return fmt.Errorf("%w: severity %q", protocol.ErrInvalid, p.Severity)

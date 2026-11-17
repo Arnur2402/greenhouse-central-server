@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"central-server/internal/auth"
@@ -84,7 +85,11 @@ func validate(user *storage.User, req Request) (value int64, err error) {
 		if req.Mode == protocol.ModeAlarm {
 			return 0, &ValidationError{"режим ALARM включает только сама теплица"}
 		}
-		if req.Mode == protocol.ModeService && user.Role == auth.RoleStudent {
+		// SERVICE — калибровка и тест оборудования, только ENGINEER;
+		// EXPERIMENT запускает преподаватель (шаблон опыта), студенту доступны IDLE, MANUAL, AUTO
+		switch {
+		case req.Mode == protocol.ModeService && user.Role != auth.RoleEngineer,
+			req.Mode == protocol.ModeExperiment && user.Role == auth.RoleStudent:
 			return 0, ErrForbidden
 		}
 		return 0, nil
@@ -106,13 +111,9 @@ func (s *Service) Create(ctx context.Context, user *storage.User, uid string, re
 	if err != nil {
 		return nil, err
 	}
+	// SENT публикуется до отправки: ответ теплицы (APPLIED/REJECTED) всегда приходит браузеру позже
+	s.publish(*cmd)
 	if status == storage.CmdSent {
-		// requested записываем до отправки: ответный state теплицы придёт позже и будет главнее
-		if cmd.Channel != "" {
-			if err := s.store.SetChannelRequested(ctx, uid, cmd.Channel, value, storage.NowMS()); err != nil {
-				return nil, err
-			}
-		}
 		err := s.sender.Send(ctx, uid, protocol.TypeCommand, protocol.CommandPayload{
 			CommandID: strconv.FormatInt(cmd.ID, 10), Channel: cmd.Channel, Mode: cmd.Mode, Value: value,
 		})
@@ -121,13 +122,18 @@ func (s *Service) Create(ctx context.Context, user *storage.User, uid string, re
 			if cmd, err = s.store.UpdateCommand(ctx, cmd.ID, storage.CmdPendingOffline, "теплица недоступна", nil); err != nil {
 				return nil, err
 			}
+			s.publish(*cmd)
 		} else if cmd.Channel != "" {
+			// requested меняется только после успешной отправки: недоставленное намерение
+			// не должно выглядеть как состояние канала
+			if err := s.store.SetChannelRequested(ctx, uid, cmd.Channel, value, storage.NowMS()); err != nil {
+				return nil, err
+			}
 			s.publishState(ctx, uid)
 		}
 	}
 	s.log.Info("команда", "uid", uid, "id", cmd.ID, "user", user.Login,
 		"channel", cmd.Channel, "mode", cmd.Mode, "value", cmd.Value, "status", cmd.Status)
-	s.publish(*cmd)
 	return cmd, nil
 }
 
@@ -179,6 +185,14 @@ func (s *Service) HandleResult(ctx context.Context, uid string, env protocol.Env
 	}
 	if cmd.Status != storage.CmdSent && cmd.Status != storage.CmdTimeout {
 		return nil // результат уже учтён
+	}
+	if len(p.Reason) > 500 {
+		p.Reason = strings.ToValidUTF8(p.Reason[:500], "")
+	}
+	if p.ConfirmedValue != nil && cmd.Channel != "" {
+		if err := protocol.ValidateChannelValue(cmd.Channel, *p.ConfirmedValue); err != nil {
+			p.ConfirmedValue = nil // значение вне диапазона канала не сохраняем как подтверждённое
+		}
 	}
 	updated, err := s.store.UpdateCommand(ctx, id, status, p.Reason, p.ConfirmedValue)
 	if err != nil {
