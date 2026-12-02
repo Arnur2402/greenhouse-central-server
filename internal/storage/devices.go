@@ -95,8 +95,7 @@ func (s *Store) SetDeviceMode(ctx context.Context, uid, mode string) error {
 
 // MarkSeen одной записью сохраняет последний обработанный seq и время активности устройства.
 func (s *Store) MarkSeen(ctx context.Context, uid string, seq, seenMS int64) error {
-	return affected(s.db.ExecContext(ctx,
-		`UPDATE devices SET last_seq = ?, last_seen_ms = ? WHERE uid = ?`, seq, seenMS, uid))
+	return affected(s.markSeen.ExecContext(ctx, seq, seenMS, uid))
 }
 
 // SetDeviceOnline меняет статус и время активности одной записью.

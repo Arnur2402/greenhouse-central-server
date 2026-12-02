@@ -65,20 +65,24 @@ func (d *devConn) send(typ string, seq int64, payload any) {
 	}
 }
 
-// next возвращает следующее сообщение сервера.
+// next возвращает следующее сообщение сервера, кроме его ping.
 func (d *devConn) next() protocol.Envelope {
 	d.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, data, err := d.conn.Read(ctx)
-	if err != nil {
-		d.t.Fatalf("чтение: %v", err)
+	for {
+		_, data, err := d.conn.Read(ctx)
+		if err != nil {
+			d.t.Fatalf("чтение: %v", err)
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			d.t.Fatal(err)
+		}
+		if env.Type != protocol.TypePing { // heartbeat сервера пропускаем
+			return env
+		}
 	}
-	var env protocol.Envelope
-	if err := json.Unmarshal(data, &env); err != nil {
-		d.t.Fatal(err)
-	}
-	return env
 }
 
 // read ждёт следующее сообщение сервера указанного типа.

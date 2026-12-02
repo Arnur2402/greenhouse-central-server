@@ -272,49 +272,6 @@ func TestCommands(t *testing.T) {
 	}
 }
 
-func TestAlarmLifecycle(t *testing.T) {
-	s := openTest(t)
-	ctx := context.Background()
-	s.CreateDevice(ctx, "GH-01", "Т1", "h")
-	u, _ := s.CreateUser(ctx, "t", "h", "TEACHER", "")
-
-	a, opened, err := s.OpenAlarm(ctx, "GH-01", "LEAK", "CRITICAL", "протечка", 100)
-	if err != nil || !opened {
-		t.Fatal(opened, err)
-	}
-	a2, opened, err := s.OpenAlarm(ctx, "GH-01", "LEAK", "CRITICAL", "протечка", 200)
-	if err != nil || opened || a2.ID != a.ID {
-		t.Fatalf("повторное открытие должно вернуть ту же аварию: %+v %v %v", a2, opened, err)
-	}
-
-	acked, err := s.AckAlarm(ctx, a.ID, u.ID, 300)
-	if err != nil || acked.AckedAt == nil || *acked.AckedAt != 300 || *acked.AckedBy != u.ID {
-		t.Fatalf("ack = %+v, %v", acked, err)
-	}
-	if again, _ := s.AckAlarm(ctx, a.ID, u.ID, 999); *again.AckedAt != 300 {
-		t.Fatal("повторный ack не должен менять время")
-	}
-
-	active, _ := s.ListAlarms(ctx, AlarmFilter{ActiveOnly: true})
-	if len(active) != 1 {
-		t.Fatalf("active = %d", len(active))
-	}
-	closed, err := s.CloseAlarms(ctx, "GH-01", "LEAK", 400)
-	if err != nil || len(closed) != 1 || *closed[0].ClosedAt != 400 {
-		t.Fatalf("closed = %+v, %v", closed, err)
-	}
-	active, _ = s.ListAlarms(ctx, AlarmFilter{ActiveOnly: true})
-	if len(active) != 0 {
-		t.Fatalf("active = %d", len(active))
-	}
-	if none, _ := s.ListAlarms(ctx, AlarmFilter{UIDs: []string{}}); len(none) != 0 {
-		t.Fatal("пустой список теплиц → пустой результат")
-	}
-	if mine, _ := s.ListAlarms(ctx, AlarmFilter{UIDs: []string{"GH-01"}}); len(mine) != 1 {
-		t.Fatalf("mine = %d", len(mine))
-	}
-}
-
 func TestAudit(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
@@ -334,5 +291,103 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAlarmLifecycle(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	s.CreateDevice(ctx, "GH-01", "Т1", "h")
+	u, _ := s.CreateUser(ctx, "t", "h", "TEACHER", "")
+	active := func() []Alarm {
+		list, err := s.ListAlarms(ctx, AlarmFilter{ActiveOnly: true})
+		must(t, err)
+		return list
+	}
+
+	// критическая авария: причина устранена, но без подтверждения авария остаётся открытой
+	a, changed, err := s.OpenAlarm(ctx, "GH-01", "LEAK", "CRITICAL", "протечка", 100)
+	if err != nil || !changed || !a.RequireAck {
+		t.Fatal(a, changed, err)
+	}
+	if a2, changed, _ := s.OpenAlarm(ctx, "GH-01", "LEAK", "CRITICAL", "протечка", 200); changed || a2.ID != a.ID {
+		t.Fatalf("повторное открытие должно вернуть ту же аварию: %+v %v", a2, changed)
+	}
+	cleared, err := s.ClearAlarms(ctx, "GH-01", "LEAK", 300)
+	if err != nil || len(cleared) != 1 || *cleared[0].ClearedAt != 300 || cleared[0].ClosedAt != nil {
+		t.Fatalf("после устранения причины: %+v %v", cleared, err)
+	}
+	if len(active()) != 1 {
+		t.Fatal("критическая авария не должна закрываться без подтверждения")
+	}
+	// причина вернулась — та же авария снова активна
+	if a3, changed, _ := s.OpenAlarm(ctx, "GH-01", "LEAK", "CRITICAL", "", 350); !changed || a3.ID != a.ID || a3.ClearedAt != nil {
+		t.Fatalf("повторная протечка: %+v %v", a3, changed)
+	}
+	// подтверждение при активной причине не закрывает
+	acked, changed, err := s.AckAlarm(ctx, a.ID, u.ID, 400)
+	if err != nil || !changed || *acked.AckedAt != 400 || *acked.AckedBy != u.ID || acked.ClosedAt != nil {
+		t.Fatalf("ack: %+v %v %v", acked, changed, err)
+	}
+	if again, changed, _ := s.AckAlarm(ctx, a.ID, u.ID, 999); changed || *again.AckedAt != 400 {
+		t.Fatal("повторный ack не должен ничего менять")
+	}
+	// устранена после подтверждения — закрывается
+	closed, _ := s.ClearAlarms(ctx, "GH-01", "LEAK", 500)
+	if len(closed) != 1 || closed[0].ClosedAt == nil || *closed[0].ClosedAt != 500 || len(active()) != 0 {
+		t.Fatalf("закрытие: %+v", closed)
+	}
+
+	// критическая: сначала устранена, потом подтверждена — закрывается при подтверждении
+	b, _, _ := s.OpenAlarm(ctx, "GH-01", "BROWNOUT", "CRITICAL", "", 600)
+	s.ClearAlarms(ctx, "GH-01", "BROWNOUT", 700)
+	if b2, _, _ := s.AckAlarm(ctx, b.ID, u.ID, 800); b2.ClosedAt == nil || *b2.ClosedAt != 800 {
+		t.Fatalf("подтверждение устранённой аварии должно её закрыть: %+v", b2)
+	}
+
+	// предупреждение закрывается само
+	s.OpenAlarm(ctx, "GH-01", "LOW_WATER", "WARNING", "", 900)
+	if c, _ := s.ClearAlarms(ctx, "GH-01", "LOW_WATER", 950); len(c) != 1 || c[0].ClosedAt == nil || c[0].RequireAck {
+		t.Fatalf("предупреждение: %+v", c)
+	}
+
+	if none, _ := s.ListAlarms(ctx, AlarmFilter{UIDs: []string{}}); len(none) != 0 {
+		t.Fatal("пустой список теплиц → пустой результат")
+	}
+	if mine, _ := s.ListAlarms(ctx, AlarmFilter{UIDs: []string{"GH-01"}}); len(mine) != 3 {
+		t.Fatalf("mine = %d", len(mine))
+	}
+	if period, _ := s.ListAlarms(ctx, AlarmFilter{From: 0, To: 650}); len(period) != 2 {
+		t.Fatalf("аварии за период: %d", len(period))
+	}
+}
+
+func TestLimitsAndSettings(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	s.CreateDevice(ctx, "GH-01", "Т1", "h")
+	u, _ := s.CreateUser(ctx, "t", "h", "TEACHER", "")
+
+	must(t, s.SetChannelLimits(ctx, "GH-01", map[string]*Limit{"LIGHT_W": {0, 600}, "PUMP_IRR": {0, 0}}, u.ID, 1))
+	l, err := s.ChannelLimits(ctx, "GH-01")
+	if err != nil || len(l) != 2 || l["LIGHT_W"].Max != 600 {
+		t.Fatalf("limits = %+v %v", l, err)
+	}
+	must(t, s.SetChannelLimits(ctx, "GH-01", map[string]*Limit{"PUMP_IRR": nil, "LIGHT_W": {100, 500}}, u.ID, 2))
+	l, _ = s.ChannelLimits(ctx, "GH-01")
+	if len(l) != 1 || l["LIGHT_W"] != (Limit{100, 500}) {
+		t.Fatalf("limits = %+v", l)
+	}
+	if err := s.SetChannelLimits(ctx, "nope", map[string]*Limit{"LIGHT_W": {0, 1}}, u.ID, 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("несуществующая теплица: %v", err)
+	}
+
+	if _, ok, err := s.IntSetting(ctx, SettingRetentionDays); ok || err != nil {
+		t.Fatal("настройка не задана", ok, err)
+	}
+	must(t, s.SetIntSetting(ctx, SettingRetentionDays, 90))
+	must(t, s.SetIntSetting(ctx, SettingRetentionDays, 120))
+	if v, ok, err := s.IntSetting(ctx, SettingRetentionDays); !ok || v != 120 || err != nil {
+		t.Fatal(v, ok, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"central-server/internal/storage"
@@ -21,10 +22,16 @@ type Service struct {
 	store *storage.Store
 	log   *slog.Logger
 	pub   Publisher
+
+	retention atomic.Int64 // срок хранения телеметрии, суток; 0 — бессрочно
+	kick      chan struct{}
 }
 
-func New(store *storage.Store, log *slog.Logger, pub Publisher) *Service {
-	return &Service{store: store, log: log, pub: pub}
+// New создаёт сервис; retentionDays — срок хранения телеметрии, суток (0 — бессрочно).
+func New(store *storage.Store, log *slog.Logger, pub Publisher, retentionDays int) *Service {
+	s := &Service{store: store, log: log, pub: pub, kick: make(chan struct{}, 1)}
+	s.retention.Store(int64(max(retentionDays, 0)))
+	return s
 }
 
 func (s *Service) publish(uid, typ string, data any) {
@@ -125,26 +132,39 @@ func (s *Service) HandleEvent(ctx context.Context, uid string, env protocol.Enve
 	return nil
 }
 
-// RunRetention раз в час удаляет телеметрию старше days суток. Работает до отмены ctx.
-func (s *Service) RunRetention(ctx context.Context, days int) {
-	if days <= 0 {
-		return
+// SetRetentionDays задаёт срок хранения телеметрии (0 — хранить бессрочно) и сразу запускает очистку.
+func (s *Service) SetRetentionDays(days int) {
+	s.retention.Store(int64(max(days, 0)))
+	select {
+	case s.kick <- struct{}{}:
+	default:
 	}
+}
+
+// RetentionDays — текущий срок хранения телеметрии, суток; 0 — бессрочно.
+func (s *Service) RetentionDays() int { return int(s.retention.Load()) }
+
+// RunRetention раз в час (и сразу после смены срока) удаляет телеметрию старше срока хранения.
+// Работает до отмены ctx.
+func (s *Service) RunRetention(ctx context.Context) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
-		before := time.Now().AddDate(0, 0, -days).UnixMilli()
-		if n, err := s.store.DeleteTelemetryBefore(ctx, before); err != nil {
-			if ctx.Err() == nil {
-				s.log.Error("retention", "err", err)
+		if days := s.RetentionDays(); days > 0 {
+			before := time.Now().AddDate(0, 0, -days).UnixMilli()
+			if n, err := s.store.DeleteTelemetryBefore(ctx, before); err != nil {
+				if ctx.Err() == nil {
+					s.log.Error("retention", "err", err)
+				}
+			} else if n > 0 {
+				s.log.Info("retention: удалена старая телеметрия", "rows", n, "older_than_days", days)
 			}
-		} else if n > 0 {
-			s.log.Info("retention: удалена старая телеметрия", "rows", n, "older_than_days", days)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-s.kick:
 		}
 	}
 }

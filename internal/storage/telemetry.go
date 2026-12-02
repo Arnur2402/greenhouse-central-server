@@ -60,9 +60,7 @@ func (s *Store) InsertTelemetry(ctx context.Context, uid string, ts, seq int64, 
 		return false, err
 	}
 	args = append(args, string(qjson))
-	res, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO telemetry (device_uid, ts, seq, `+telemetryFieldCols+`, quality_json)
-		 VALUES (`+placeholders(len(args))+`)`, args...)
+	res, err := s.insertTelemetry.ExecContext(ctx, args...)
 	if err != nil {
 		return false, err
 	}

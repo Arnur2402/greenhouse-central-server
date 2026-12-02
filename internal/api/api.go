@@ -20,6 +20,7 @@ import (
 	"central-server/internal/commands"
 	"central-server/internal/config"
 	"central-server/internal/storage"
+	"central-server/internal/telemetry"
 )
 
 // Deps — зависимости API. Заполняются в internal/app.
@@ -30,9 +31,10 @@ type Deps struct {
 	Auth  *auth.Service
 	Live  LiveHub
 	// Devices — хаб подключений теплиц.
-	Devices  DeviceHub
-	Commands *commands.Service
-	Alarms   *alarms.Service
+	Devices   DeviceHub
+	Commands  *commands.Service
+	Alarms    *alarms.Service
+	Telemetry *telemetry.Service
 }
 
 // DeviceHub — то, что REST нужно от хаба теплиц.
@@ -69,6 +71,7 @@ func New(d Deps) *API {
 	a.registerGreenhouseRoutes()
 	a.registerCommandRoutes()
 	a.registerAdminRoutes()
+	a.registerComplianceRoutes()
 	return a
 }
 

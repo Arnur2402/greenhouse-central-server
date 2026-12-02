@@ -105,120 +105,6 @@ func (s *Store) TimeoutSentCommands(ctx context.Context, beforeMS int64) ([]Comm
 	return collect(rows, err, scanCommand)
 }
 
-// ---- аварии ----
-
-type Alarm struct {
-	ID        int64  `json:"id"`
-	DeviceUID string `json:"device_uid"`
-	Code      string `json:"code"`
-	Severity  string `json:"severity"`
-	Message   string `json:"message"`
-	OpenedAt  int64  `json:"opened_at"`
-	AckedAt   *int64 `json:"acked_at"`
-	AckedBy   *int64 `json:"acked_by"`
-	ClosedAt  *int64 `json:"closed_at"`
-}
-
-const alarmCols = `id, device_uid, code, severity, message, opened_at, acked_at, acked_by, closed_at`
-
-func scanAlarm(sc scanner) (Alarm, error) {
-	var a Alarm
-	var ackedAt, ackedBy, closedAt sql.NullInt64
-	err := sc.Scan(&a.ID, &a.DeviceUID, &a.Code, &a.Severity, &a.Message, &a.OpenedAt, &ackedAt, &ackedBy, &closedAt)
-	if ackedAt.Valid {
-		a.AckedAt = &ackedAt.Int64
-	}
-	if ackedBy.Valid {
-		a.AckedBy = &ackedBy.Int64
-	}
-	if closedAt.Valid {
-		a.ClosedAt = &closedAt.Int64
-	}
-	return a, err
-}
-
-// OpenAlarm открывает аварию, если у теплицы ещё нет незакрытой аварии с этим кодом.
-// opened == false — авария уже была открыта (возвращается существующая).
-func (s *Store) OpenAlarm(ctx context.Context, uid, code, severity, message string, nowMS int64) (alarm *Alarm, opened bool, err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, false, err
-	}
-	defer tx.Rollback()
-	a, err := scanAlarm(tx.QueryRowContext(ctx,
-		`SELECT `+alarmCols+` FROM alarms WHERE device_uid = ? AND code = ? AND closed_at IS NULL LIMIT 1`, uid, code))
-	if err == nil {
-		return &a, false, tx.Commit()
-	}
-	if err != sql.ErrNoRows {
-		return nil, false, err
-	}
-	a, err = scanAlarm(tx.QueryRowContext(ctx,
-		`INSERT INTO alarms (device_uid, code, severity, message, opened_at) VALUES (?, ?, ?, ?, ?)
-		 RETURNING `+alarmCols, uid, code, severity, message, nowMS))
-	if err != nil {
-		return nil, false, err
-	}
-	return &a, true, tx.Commit()
-}
-
-// CloseAlarms закрывает все открытые аварии теплицы с этим кодом и возвращает их.
-func (s *Store) CloseAlarms(ctx context.Context, uid, code string, nowMS int64) ([]Alarm, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`UPDATE alarms SET closed_at = ? WHERE device_uid = ? AND code = ? AND closed_at IS NULL
-		 RETURNING `+alarmCols, nowMS, uid, code)
-	return collect(rows, err, scanAlarm)
-}
-
-func (s *Store) GetAlarm(ctx context.Context, id int64) (*Alarm, error) {
-	a, err := scanAlarm(s.db.QueryRowContext(ctx, `SELECT `+alarmCols+` FROM alarms WHERE id = ?`, id))
-	if err != nil {
-		return nil, notFound(err)
-	}
-	return &a, nil
-}
-
-// AckAlarm отмечает аварию подтверждённой. Повторное подтверждение ничего не меняет.
-func (s *Store) AckAlarm(ctx context.Context, id, userID, nowMS int64) (*Alarm, error) {
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE alarms SET acked_at = ?, acked_by = ? WHERE id = ? AND acked_at IS NULL`, nowMS, userID, id); err != nil {
-		return nil, err
-	}
-	return s.GetAlarm(ctx, id)
-}
-
-// AlarmFilter: ActiveOnly — только незакрытые; UIDs != nil — только эти теплицы.
-type AlarmFilter struct {
-	ActiveOnly bool
-	UIDs       []string
-	Limit      int
-}
-
-// ListAlarms возвращает аварии, новые первыми.
-func (s *Store) ListAlarms(ctx context.Context, f AlarmFilter) ([]Alarm, error) {
-	if f.UIDs != nil && len(f.UIDs) == 0 {
-		return []Alarm{}, nil
-	}
-	q := `SELECT ` + alarmCols + ` FROM alarms WHERE 1 = 1`
-	var args []any
-	if f.ActiveOnly {
-		q += ` AND closed_at IS NULL`
-	}
-	if f.UIDs != nil {
-		q += ` AND device_uid IN (` + placeholders(len(f.UIDs)) + `)`
-		for _, u := range f.UIDs {
-			args = append(args, u)
-		}
-	}
-	q += ` ORDER BY opened_at DESC, id DESC`
-	if f.Limit > 0 {
-		q += ` LIMIT ?`
-		args = append(args, f.Limit)
-	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	return collect(rows, err, scanAlarm)
-}
-
 // ---- журнал действий ----
 
 type AuditEntry struct {
@@ -261,4 +147,12 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) 
 		e.Details = json.RawMessage(details)
 		return e, err
 	})
+}
+
+// ListCommandsBetween возвращает команды теплицы, созданные за период, новые первыми.
+func (s *Store) ListCommandsBetween(ctx context.Context, uid string, from, to int64, limit int) ([]Command, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+commandCols+` FROM commands WHERE device_uid = ? AND created_at >= ? AND created_at <= ?
+		 ORDER BY created_at DESC, id DESC LIMIT ?`, uid, from, to, limit)
+	return collect(rows, err, scanCommand)
 }

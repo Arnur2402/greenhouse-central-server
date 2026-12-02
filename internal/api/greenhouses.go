@@ -86,6 +86,9 @@ type greenhouseView struct {
 	Channels     map[string]storage.ChannelState `json:"channels,omitempty"`
 	// ChannelsStale — теплица не на связи: состояние каналов последнее известное, а не текущее.
 	ChannelsStale bool `json:"channels_stale"`
+	// LatestStale — теплица не на связи: последние значения устарели, хотя датчики и считали их достоверными
+	// (спецификация, разделы 9.1, 17: устаревшее число не должно восприниматься как текущее).
+	LatestStale bool `json:"latest_stale"`
 }
 
 // greenhouseViews собирает карточки теплиц тремя запросами на весь список, а не тремя на каждую теплицу.
@@ -113,7 +116,8 @@ func (a *API) greenhouseViews(r *http.Request, devices []storage.Device) ([]*gre
 	}
 	out := make([]*greenhouseView, 0, len(devices))
 	for _, d := range devices {
-		v := &greenhouseView{Device: d, ActiveAlarms: byUID[d.UID], ChannelsStale: d.Status != storage.StatusOnline}
+		v := &greenhouseView{Device: d, ActiveAlarms: byUID[d.UID], ChannelsStale: d.Status != storage.StatusOnline,
+			LatestStale: d.Status != storage.StatusOnline}
 		if v.ActiveAlarms == nil {
 			v.ActiveAlarms = []storage.Alarm{}
 		}
@@ -395,6 +399,15 @@ func (a *API) setAssignment(w http.ResponseWriter, r *http.Request, u *storage.U
 		}
 		student = &studentBrief{ID: target.ID, Login: target.Login, FullName: target.FullName}
 	}
+	prev, err := a.Store.AssignedUser(r.Context(), uid)
+	if err != nil {
+		a.serverError(w, r, err)
+		return
+	}
+	var oldUserID *int64
+	if prev != nil {
+		oldUserID = &prev.ID
+	}
 	if err := a.Store.SetAssignment(r.Context(), uid, req.UserID); err != nil {
 		a.serverError(w, r, err)
 		return
@@ -402,6 +415,6 @@ func (a *API) setAssignment(w http.ResponseWriter, r *http.Request, u *storage.U
 	if a.Live != nil {
 		a.Live.RefreshAccess()
 	}
-	a.audit(r, u, "assignment.set", map[string]any{"device_uid": uid, "user_id": req.UserID})
+	a.audit(r, u, "assignment.set", map[string]any{"device_uid": uid, "old_user_id": oldUserID, "user_id": req.UserID})
 	writeJSON(w, http.StatusOK, map[string]any{"device_uid": uid, "student": student})
 }

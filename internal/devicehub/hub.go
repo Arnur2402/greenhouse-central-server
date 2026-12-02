@@ -42,8 +42,9 @@ type Hooks struct {
 	// Ошибка protocol.ErrInvalid означает «подтвердить и отбросить»,
 	// любая другая — «не подтверждать, устройство пришлёт ещё раз».
 	Message func(ctx context.Context, uid string, env protocol.Envelope) error
-	// Connected вызывается после hello.
-	Connected func(ctx context.Context, uid string)
+	// Ready вызывается, когда после подключения теплица сообщила текущее состояние (первый state).
+	// Спецификация, раздел 16: до повторного чтения режима и safety-статуса новые команды не разрешаются.
+	Ready func(ctx context.Context, uid string)
 	// Online / Offline вызываются при смене статуса.
 	Online  func(ctx context.Context, uid string)
 	Offline func(ctx context.Context, uid string)
@@ -81,6 +82,8 @@ type session struct {
 	conn *websocket.Conn
 	wmu  sync.Mutex
 	done chan struct{} // закрывается, когда обработчик соединения завершился
+	// ready — теплица после подключения прислала state: команды разрешены
+	ready atomic.Bool
 }
 
 func (s *session) send(ctx context.Context, typ string, payload any) error {
@@ -202,6 +205,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	dev := h.device(d)
+	hbCtx, stopHeartbeat := context.WithCancel(r.Context())
+	defer stopHeartbeat()
+	go h.heartbeat(hbCtx, s)
 	h.log.Info("теплица подключилась", "uid", s.uid, "remote", r.RemoteAddr)
 	err = h.readLoop(r.Context(), s, dev)
 	h.log.Info("теплица отключилась", "uid", s.uid, "reason", err)
@@ -261,9 +267,6 @@ func (h *Hub) handle(ctx context.Context, s *session, dev *device, env protocol.
 		if err := h.store.UpdateDeviceHello(ctx, s.uid, truncate(p.SWVersion, 64), truncate(p.FWVersion, 64), p.ProtocolVersion); err != nil {
 			return err
 		}
-		if h.hooks.Connected != nil {
-			h.hooks.Connected(ctx, s.uid)
-		}
 		// сообщаем устройству, что уже сохранено: оно не будет досылать лишнее
 		dev.msgMu.Lock()
 		up := dev.lastSeq
@@ -285,9 +288,11 @@ func (h *Hub) handle(ctx context.Context, s *session, dev *device, env protocol.
 
 	dev.msgMu.Lock()
 	if env.Seq > dev.lastSeq { // иначе это повтор уже сохранённого сообщения — только подтверждаем
+		accepted := true
 		if h.hooks.Message != nil {
 			err := h.hooks.Message(ctx, s.uid, env)
 			if errors.Is(err, protocol.ErrInvalid) {
+				accepted = false
 				h.log.Warn("некорректное сообщение отброшено", "uid", s.uid, "type", env.Type, "seq", env.Seq, "err", err)
 			} else if err != nil {
 				dev.msgMu.Unlock()
@@ -301,10 +306,38 @@ func (h *Hub) handle(ctx context.Context, s *session, dev *device, env protocol.
 		}
 		dev.lastSeq = env.Seq
 		dev.persisted.Store(now)
+		if env.Type == protocol.TypeState && accepted && !s.ready.Load() {
+			s.ready.Store(true)
+			if h.hooks.Ready != nil {
+				h.hooks.Ready(ctx, s.uid)
+			}
+		}
 	}
 	up := dev.lastSeq
 	dev.msgMu.Unlock()
 	return s.send(ctx, protocol.TypeAck, protocol.AckPayload{UpToSeq: up})
+}
+
+// heartbeat периодически шлёт теплице ping. Спецификация, раздел 15: по пропаже heartbeat от backend
+// теплица отменяет ручные команды и возвращается к локальной безопасной политике. Ответ pong заодно
+// подтверждает, что соединение живо.
+func (h *Hub) heartbeat(ctx context.Context, s *session) {
+	interval := min(h.timeout/3, 10*time.Second)
+	interval = max(interval, 100*time.Millisecond)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.done:
+			return
+		case <-t.C:
+			if err := s.send(ctx, protocol.TypePing, nil); err != nil {
+				return
+			}
+		}
+	}
 }
 
 // touch отмечает активность устройства и при необходимости переводит его в ONLINE.
@@ -399,12 +432,14 @@ func (h *Hub) markOffline(ctx context.Context, dev *device, deadline int64) {
 	h.publishStatus(dev.uid, storage.StatusOffline, lastSeen)
 }
 
-// IsConnected сообщает, есть ли у теплицы открытое соединение со статусом ONLINE.
+// IsConnected сообщает, можно ли отправлять теплице команды: соединение открыто, статус ONLINE
+// и после подключения теплица уже сообщила своё текущее состояние.
 func (h *Hub) IsConnected(uid string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	dev := h.devices[uid]
-	return h.sessions[uid] != nil && dev != nil && dev.online.Load()
+	s := h.sessions[uid]
+	return s != nil && s.ready.Load() && dev != nil && dev.online.Load()
 }
 
 // Send отправляет теплице сообщение сервера (command). ErrOffline — соединения нет.

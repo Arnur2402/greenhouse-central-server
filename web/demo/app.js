@@ -158,7 +158,8 @@ function onLive(m) {
       g.status = d.status;
       g.last_seen = d.last_seen;
       g.channels_stale = d.status !== 'ONLINE';
-      if (open) renderChannels(g);
+      g.latest_stale = g.channels_stale;
+      if (open) { renderChannels(g); renderReadings(g); }
       break;
     case 'telemetry':
       // досланные после обрыва кадры старше уже показанного — последним значением не считаются
@@ -224,7 +225,7 @@ function value(name, pv) {
 function alarmItem(a, withAck) {
   const canAck = withAck && !a.acked_at && S.user.role !== 'STUDENT';
   return `<li class="${esc(a.severity)}"><span><b>${esc(ALARMS[a.code] || a.code)}</b>${a.message ? ' — ' + esc(a.message) : ''}
-    <span class="sub">с ${time(a.opened_at)}${a.acked_at ? ' · подтверждена' : ''}</span></span>
+    <span class="sub">с ${time(a.opened_at)}${a.cleared_at ? ' · причина устранена, ждёт подтверждения' : ''}${a.acked_at ? ' · подтверждена' : ''}</span></span>
     ${canAck ? `<button type="button" data-ack="${a.id}">Подтвердить</button>` : ''}</li>`;
 }
 
@@ -329,17 +330,19 @@ async function openDetail(uid) {
 async function refreshDetail() {
   const uid = S.selected;
   try {
-    const [g, events, commands, dli] = await Promise.all([
+    const [g, events, commands, dli, limits] = await Promise.all([
       api('GET', `/api/greenhouses/${uid}`),
       api('GET', `/api/greenhouses/${uid}/events?limit=30`),
       api('GET', `/api/greenhouses/${uid}/commands?limit=15`),
       api('GET', `/api/greenhouses/${uid}/dli`),
+      api('GET', `/api/greenhouses/${uid}/limits`),
     ]);
     if (S.selected !== uid) return;
     S.gh.set(uid, g);
     S.events = events;
     S.commands = commands;
     S.dli = dli;
+    S.limits = limits;
     renderCard(g); renderHead(g); renderAlarms(g); renderModes(g); renderChannels(g); renderReadings(g);
     renderCommands(); renderEvents();
   } catch (e) {
@@ -388,6 +391,9 @@ function renderChannels(g) {
     const bar = $(`#d-bar-${c.id}`);
     if (bar) bar.style.width = ((st.confirmed || 0) / c.max * 100) + '%';
     const slider = $(`.channel[data-ch="${c.id}"] input[type=range]`);
+    // студенту ползунок ограничен пределами, которые задал преподаватель
+    const lim = S.user.role === 'STUDENT' && S.limits && S.limits[c.id];
+    if (slider && lim) { slider.min = lim.min; slider.max = lim.max; }
     if (slider && document.activeElement !== slider && !slider.dataset.busy) slider.value = st.requested || 0;
   }
 }
@@ -395,7 +401,9 @@ function renderChannels(g) {
 function renderReadings(g) {
   const values = (g.latest && g.latest.values) || {};
   const derived = (g.latest && g.latest.derived) || {};
-  $('#d-readings').innerHTML = S.meta.fields.map((f) =>
+  $('#d-readings').innerHTML = (g.latest_stale || g.status !== 'ONLINE'
+    ? `<div style="grid-column:1/-1" class="bad">Теплица не на связи: значения устарели (получены ${time(g.latest && g.latest.ts)})</div>` : '') +
+    S.meta.fields.map((f) =>
     `<div><dt>${esc(f.title)}</dt><dd>${value(f.name, values[f.name])}</dd></div>`).join('') +
     (S.meta.derived || []).map((f) =>
       `<div><dt>${esc(f.title)}</dt><dd>${value(f.name, derived[f.name])}</dd></div>`).join('') +

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"central-server/pkg/protocol"
 )
 
 //go:embed migrations/*.sql
@@ -26,6 +28,10 @@ var (
 
 type Store struct {
 	db *sql.DB
+
+	// подготовленные запросы горячего пути: на каждый кадр телеметрии от каждой теплицы
+	insertTelemetry *sql.Stmt
+	markSeen        *sql.Stmt
 }
 
 // NowMS — текущее время, Unix мс, UTC.
@@ -50,10 +56,34 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("миграции: %w", err)
 	}
+	if err := s.prepare(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("подготовка запросов: %w", err)
+	}
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) prepare(ctx context.Context) error {
+	var err error
+	if s.insertTelemetry, err = s.db.PrepareContext(ctx,
+		`INSERT OR IGNORE INTO telemetry (device_uid, ts, seq, `+telemetryFieldCols+`, quality_json)
+		 VALUES (`+placeholders(len(protocol.Fields)+4)+`)`); err != nil {
+		return err
+	}
+	s.markSeen, err = s.db.PrepareContext(ctx, `UPDATE devices SET last_seq = ?, last_seen_ms = ? WHERE uid = ?`)
+	return err
+}
+
+// Close закрывает БД. Перед закрытием SQLite обновляет статистику для планировщика запросов.
+func (s *Store) Close() error {
+	_, _ = s.db.Exec(`PRAGMA optimize`)
+	for _, st := range []*sql.Stmt{s.insertTelemetry, s.markSeen} {
+		if st != nil {
+			st.Close()
+		}
+	}
+	return s.db.Close()
+}
 
 // RawDB даёт прямой доступ к БД для тестов и разовых проверок.
 func (s *Store) RawDB() *sql.DB { return s.db }

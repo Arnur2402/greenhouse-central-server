@@ -27,7 +27,7 @@ func (a *API) ackAlarm(w http.ResponseWriter, r *http.Request, u *storage.User) 
 		writeError(w, http.StatusBadRequest, "некорректный id")
 		return
 	}
-	alarm, err := a.Alarms.Ack(r.Context(), id, u.ID)
+	alarm, changed, err := a.Alarms.Ack(r.Context(), id, u.ID)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "авария не найдена")
 		return
@@ -36,7 +36,9 @@ func (a *API) ackAlarm(w http.ResponseWriter, r *http.Request, u *storage.User) 
 		a.serverError(w, r, err)
 		return
 	}
-	a.audit(r, u, "alarm.ack", map[string]any{"id": id, "device_uid": alarm.DeviceUID, "code": alarm.Code})
+	if changed {
+		a.audit(r, u, "alarm.ack", map[string]any{"id": id, "device_uid": alarm.DeviceUID, "code": alarm.Code, "closed": alarm.ClosedAt != nil})
+	}
 	writeJSON(w, http.StatusOK, alarm)
 }
 

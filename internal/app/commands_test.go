@@ -167,9 +167,20 @@ func TestCommandToOfflineGreenhouse(t *testing.T) {
 		t.Fatalf("requested=%d confirmed=%d", req, conf)
 	}
 
-	// теплица подключается: команда EXPIRED и не доставляется
+	// теплица подключилась, но ещё не сообщила состояние: команды не отправляются (спецификация, раздел 16)
 	d := e.dialDevice(tok)
 	d.hello("GH-01")
+	var early cmdView
+	e.want(202, "POST", path, e.admin, map[string]any{"channel": "LIGHT_W", "value": 100}, &early)
+	if early.Status != "PENDING_OFFLINE" {
+		t.Fatalf("команда до получения state: %+v", early)
+	}
+	// после state: старые команды EXPIRED и не доставляются, новые — отправляются
+	d.send(protocol.TypeState, 1, protocol.StatePayload{Mode: protocol.ModeManual})
+	d.ack()
+	if c := e.commandStatus(e.admin, "GH-01", early.ID); c.Status != "EXPIRED" {
+		t.Fatalf("команда до state после него: %+v", c)
+	}
 	if c := e.commandStatus(e.admin, "GH-01", cmd.ID); c.Status != "EXPIRED" {
 		t.Fatalf("после подключения: %+v", c)
 	}

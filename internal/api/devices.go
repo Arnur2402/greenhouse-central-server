@@ -67,7 +67,16 @@ func (a *API) renameDevice(w http.ResponseWriter, r *http.Request, u *storage.Us
 		writeError(w, http.StatusBadRequest, "name обязателен")
 		return
 	}
-	err := a.Store.RenameDevice(r.Context(), uid, req.Name)
+	old, err := a.Store.GetDevice(r.Context(), uid)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "теплица не найдена")
+		return
+	}
+	if err != nil {
+		a.serverError(w, r, err)
+		return
+	}
+	err = a.Store.RenameDevice(r.Context(), uid, req.Name)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "теплица не найдена")
 		return
@@ -81,7 +90,7 @@ func (a *API) renameDevice(w http.ResponseWriter, r *http.Request, u *storage.Us
 		a.serverError(w, r, err)
 		return
 	}
-	a.audit(r, u, "device.rename", map[string]any{"uid": uid, "name": req.Name})
+	a.audit(r, u, "device.rename", map[string]any{"uid": uid, "old_name": old.Name, "name": req.Name})
 	writeJSON(w, http.StatusOK, dev)
 }
 

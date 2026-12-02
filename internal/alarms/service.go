@@ -48,7 +48,7 @@ func (s *Service) HandleDevice(ctx context.Context, uid string, env protocol.Env
 		ts = storage.NowMS()
 	}
 	if !p.Active {
-		return s.close(ctx, uid, p.Code, ts)
+		return s.clear(ctx, uid, p.Code, ts)
 	}
 	if len(p.Message) > maxMessageLen {
 		p.Message = strings.ToValidUTF8(p.Message[:maxMessageLen], "") // не раздуваем БД
@@ -60,24 +60,29 @@ func (s *Service) HandleDevice(ctx context.Context, uid string, env protocol.Env
 }
 
 func (s *Service) open(ctx context.Context, uid, code, severity, message string, ts int64) error {
-	a, opened, err := s.store.OpenAlarm(ctx, uid, code, severity, message, ts)
+	a, changed, err := s.store.OpenAlarm(ctx, uid, code, severity, message, ts)
 	if err != nil {
 		return err
 	}
-	if opened {
-		s.log.Warn("авария открыта", "uid", uid, "code", code, "severity", severity, "message", message)
+	if changed {
+		s.log.Warn("авария активна", "uid", uid, "code", code, "severity", severity, "message", message)
 		s.publish(*a)
 	}
 	return nil
 }
 
-func (s *Service) close(ctx context.Context, uid, code string, ts int64) error {
-	closed, err := s.store.CloseAlarms(ctx, uid, code, ts)
+// clear отмечает, что причина устранена. Авария, требующая подтверждения, остаётся открытой до него.
+func (s *Service) clear(ctx context.Context, uid, code string, ts int64) error {
+	list, err := s.store.ClearAlarms(ctx, uid, code, ts)
 	if err != nil {
 		return err
 	}
-	for _, a := range closed {
-		s.log.Info("авария закрыта", "uid", uid, "code", code)
+	for _, a := range list {
+		if a.ClosedAt != nil {
+			s.log.Info("авария закрыта", "uid", uid, "code", code)
+		} else {
+			s.log.Info("причина аварии устранена, ждём подтверждения пользователя", "uid", uid, "code", code)
+		}
 		s.publish(a)
 	}
 	return nil
@@ -92,19 +97,22 @@ func (s *Service) DeviceOffline(ctx context.Context, uid string) {
 	}
 }
 
-// DeviceOnline закрывает аварию DEVICE_OFFLINE.
+// DeviceOnline снимает аварию DEVICE_OFFLINE (предупреждение — закрывается само, факт остаётся в журнале).
 func (s *Service) DeviceOnline(ctx context.Context, uid string) {
-	if err := s.close(ctx, uid, protocol.AlarmDeviceOffline, storage.NowMS()); err != nil {
+	if err := s.clear(ctx, uid, protocol.AlarmDeviceOffline, storage.NowMS()); err != nil {
 		s.log.Error("DEVICE_OFFLINE", "uid", uid, "err", err)
 	}
 }
 
-// Ack отмечает аварию подтверждённой пользователем.
-func (s *Service) Ack(ctx context.Context, id, userID int64) (*storage.Alarm, error) {
-	a, err := s.store.AckAlarm(ctx, id, userID, storage.NowMS())
+// Ack отмечает аварию подтверждённой пользователем; устранённая авария при этом закрывается.
+// changed == false — авария уже была подтверждена раньше.
+func (s *Service) Ack(ctx context.Context, id, userID int64) (alarm *storage.Alarm, changed bool, err error) {
+	a, changed, err := s.store.AckAlarm(ctx, id, userID, storage.NowMS())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	s.publish(*a)
-	return a, nil
+	if changed {
+		s.publish(*a)
+	}
+	return a, changed, nil
 }

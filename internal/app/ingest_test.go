@@ -125,9 +125,17 @@ func TestIngestStateEventAlarm(t *testing.T) {
 	}
 	d.send(protocol.TypeAlarm, 4, protocol.AlarmPayload{Code: protocol.AlarmLeak, Active: false})
 	d.ack()
+	// критическая авария после устранения причины ждёт подтверждения (спецификация, раздел 20)
+	active, _ = e.app.Store.ListAlarms(ctx, storage.AlarmFilter{ActiveOnly: true})
+	if len(active) != 1 || active[0].ClearedAt == nil {
+		t.Fatalf("протечка должна ждать подтверждения: %+v", active)
+	}
+	if _, _, err := e.app.Alarms.Ack(ctx, active[0].ID, 1); err != nil {
+		t.Fatal(err)
+	}
 	active, _ = e.app.Store.ListAlarms(ctx, storage.AlarmFilter{ActiveOnly: true})
 	if len(active) != 0 {
-		t.Fatalf("авария должна закрыться: %+v", active)
+		t.Fatalf("после подтверждения авария должна закрыться: %+v", active)
 	}
 
 	// некорректные сообщения подтверждаются и отбрасываются, соединение живёт

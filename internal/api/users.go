@@ -216,7 +216,9 @@ func (a *API) updateUser(w http.ResponseWriter, r *http.Request, u *storage.User
 	if patch.Role != nil && a.Live != nil {
 		a.Live.RefreshAccess() // роль изменилась — пересчитать доступ открытых live-соединений
 	}
-	a.audit(r, u, "user.update", map[string]any{"id": id, "login": updated.Login, "changed": changed})
+	a.audit(r, u, "user.update", map[string]any{"id": id, "login": updated.Login, "changed": changed,
+		"old": map[string]string{"role": target.Role, "full_name": target.FullName},
+		"new": map[string]string{"role": updated.Role, "full_name": updated.FullName}})
 	writeJSON(w, http.StatusOK, updated)
 }
 

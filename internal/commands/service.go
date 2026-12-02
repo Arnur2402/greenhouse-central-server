@@ -103,6 +103,16 @@ func (s *Service) Create(ctx context.Context, user *storage.User, uid string, re
 	if err != nil {
 		return nil, err
 	}
+	// пределы, которые преподаватель задал для студентов этой теплицы (спецификация, разделы 1, 17, 27)
+	if user.Role == auth.RoleStudent && req.Channel != "" {
+		limits, err := s.store.ChannelLimits(ctx, uid)
+		if err != nil {
+			return nil, err
+		}
+		if l, ok := limits[req.Channel]; ok && (value < l.Min || value > l.Max) {
+			return nil, fmt.Errorf("%w: преподаватель разрешил для %s значения %d…%d", ErrForbidden, req.Channel, l.Min, l.Max)
+		}
+	}
 	status := storage.CmdPendingOffline
 	if s.sender.IsConnected(uid) {
 		status = storage.CmdSent

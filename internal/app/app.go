@@ -58,18 +58,26 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 		return nil, err
 	}
 	a.Live = livehub.New(a.Auth, store, log, cfg.CORSOrigins)
-	a.Telemetry = telemetry.New(store, log, a.Live)
+	// срок хранения, заданный администратором через API, важнее RETENTION_DAYS
+	retention := cfg.RetentionDays
+	if v, ok, err := store.IntSetting(ctx, storage.SettingRetentionDays); err != nil {
+		store.Close()
+		return nil, err
+	} else if ok {
+		retention = int(v)
+	}
+	a.Telemetry = telemetry.New(store, log, a.Live, retention)
 	a.Alarms = alarms.New(store, log, a.Live)
 	a.Devices = devicehub.New(store, log, a.Live, cfg.OfflineTimeout, devicehub.Hooks{
-		Message:   a.handleDeviceMessage,
-		Connected: func(ctx context.Context, uid string) { a.Commands.ExpirePending(ctx, uid) },
-		Online:    a.Alarms.DeviceOnline,
-		Offline:   a.Alarms.DeviceOffline,
+		Message: a.handleDeviceMessage,
+		Ready:   func(ctx context.Context, uid string) { a.Commands.ExpirePending(ctx, uid) },
+		Online:  a.Alarms.DeviceOnline,
+		Offline: a.Alarms.DeviceOffline,
 	})
 	a.Commands = commands.New(store, log, a.Devices, a.Live, cfg.CommandTimeout)
 	a.api = api.New(api.Deps{
 		Cfg: cfg, Log: log, Store: store, Auth: a.Auth, Devices: a.Devices, Live: a.Live,
-		Commands: a.Commands, Alarms: a.Alarms,
+		Commands: a.Commands, Alarms: a.Alarms, Telemetry: a.Telemetry,
 	})
 	a.api.Mux().Handle("GET /ws/device", a.Devices)
 	a.api.Mux().Handle("GET /ws/live", a.Live)
@@ -138,7 +146,7 @@ func (a *App) Handler() http.Handler { return a.api.Handler() }
 func (a *App) Start(ctx context.Context) {
 	a.goBG(func() { a.Devices.Run(ctx) })
 	a.goBG(func() { a.Commands.Run(ctx) })
-	a.goBG(func() { a.Telemetry.RunRetention(ctx, a.cfg.RetentionDays) })
+	a.goBG(func() { a.Telemetry.RunRetention(ctx) })
 }
 
 func (a *App) goBG(fn func()) {
