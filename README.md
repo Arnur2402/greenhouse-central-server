@@ -135,6 +135,7 @@ SIM_ADMIN_PASSWORD=admin12345 go run ./cmd/simulator -provision
 
 - [docs/protocol.md](docs/protocol.md) — протокол теплица ↔ сервер (для backend на Pi);
 - [docs/api.md](docs/api.md) — REST и WebSocket для фронтенда;
+- [docs/spec_compliance.md](docs/spec_compliance.md) — соответствие технической спецификации по разделам;
 - [docs/decisions.md](docs/decisions.md) — решения по неясным местам ТЗ и то, что не проверено.
 
 ## Структура
